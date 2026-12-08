@@ -2,8 +2,10 @@
 //! inference servers such as llama.cpp (`llama-server`), vLLM, SGLang or Ollama.
 
 use std::collections::{BTreeMap, HashMap};
-use std::io::{BufRead, BufReader, Read};
-use std::sync::mpsc;
+use std::io::{self, BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 use nosh_engine::{
@@ -12,6 +14,11 @@ use nosh_engine::{
     shorten_tool_result,
 };
 use serde_json::{Map, Value, json};
+use ureq::unversioned::resolver::DefaultResolver;
+use ureq::unversioned::transport::{
+    Buffers, ConnectProxyConnector, ConnectionDetails, Connector, Either, LazyBuffers, NextTimeout,
+    RustlsConnector, Transport,
+};
 
 const USER_AGENT: &str = concat!("nosh/", env!("CARGO_PKG_VERSION"));
 const TOOL_DEF_SEP: &str = "<tool_def_sep>";
@@ -165,6 +172,22 @@ impl ApiAuth {
     fn header_value(&self) -> String {
         format!("Bearer {}", self.token)
     }
+
+    fn redact(&self, text: &str) -> String {
+        let mut out = text.replace(&self.token, "<redacted>");
+        let trimmed = self.token.trim();
+        if !trimmed.is_empty() && trimmed != self.token {
+            out = out.replace(trimmed, "<redacted>");
+        }
+        out
+    }
+}
+
+fn redact_auth(auth: Option<&ApiAuth>, text: String) -> String {
+    match auth {
+        Some(auth) => auth.redact(&text),
+        None => text,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -208,7 +231,203 @@ impl std::fmt::Display for ApiError {
 
 impl std::error::Error for ApiError {}
 
-fn build_agent(endpoint: &ApiEndpoint, timeout: Duration) -> ureq::Agent {
+#[derive(Default)]
+struct RequestCancel {
+    cancelled: AtomicBool,
+    sockets: Mutex<Vec<TcpStream>>,
+}
+
+impl std::fmt::Debug for RequestCancel {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RequestCancel")
+            .field("cancelled", &self.is_cancelled())
+            .finish()
+    }
+}
+
+impl RequestCancel {
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        let sockets = std::mem::take(&mut *self.sockets.lock().unwrap_or_else(|e| e.into_inner()));
+        for stream in sockets {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn register(&self, stream: &TcpStream) -> io::Result<()> {
+        let cloned = stream.try_clone()?;
+        let mut guard = self.sockets.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_cancelled() {
+            let _ = cloned.shutdown(Shutdown::Both);
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "request cancelled",
+            ));
+        }
+        guard.push(cloned);
+        Ok(())
+    }
+}
+
+const READ_SLICE: Duration = Duration::from_millis(100);
+
+#[derive(Debug)]
+struct CancellableTcpConnector {
+    cancel: Arc<RequestCancel>,
+}
+
+impl<In: Transport> Connector<In> for CancellableTcpConnector {
+    type Out = Either<In, CancellableTcpTransport>;
+
+    fn connect(
+        &self,
+        details: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        if let Some(transport) = chained {
+            return Ok(Some(Either::A(transport)));
+        }
+        if self.cancel.is_cancelled() {
+            return Err(ureq::Error::Io(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "request cancelled",
+            )));
+        }
+        let per_addr = details
+            .timeout
+            .not_zero()
+            .map(|d| *d)
+            .unwrap_or(Duration::from_secs(10));
+        let mut last_err = None;
+        for addr in &details.addrs {
+            if self.cancel.is_cancelled() {
+                return Err(ureq::Error::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "request cancelled",
+                )));
+            }
+            match TcpStream::connect_timeout(addr, per_addr) {
+                Ok(stream) => {
+                    if details.config.no_delay() {
+                        let _ = stream.set_nodelay(true);
+                    }
+                    self.cancel.register(&stream)?;
+                    let buffers = LazyBuffers::new(
+                        details.config.input_buffer_size(),
+                        details.config.output_buffer_size(),
+                    );
+                    return Ok(Some(Either::B(CancellableTcpTransport {
+                        stream,
+                        buffers,
+                        cancel: self.cancel.clone(),
+                    })));
+                }
+                Err(error) => last_err = Some(error),
+            }
+        }
+        Err(ureq::Error::Io(last_err.unwrap_or_else(|| {
+            io::Error::new(io::ErrorKind::ConnectionRefused, "connection refused")
+        })))
+    }
+}
+
+struct CancellableTcpTransport {
+    stream: TcpStream,
+    buffers: LazyBuffers,
+    cancel: Arc<RequestCancel>,
+}
+
+impl std::fmt::Debug for CancellableTcpTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CancellableTcpTransport").finish()
+    }
+}
+
+impl Transport for CancellableTcpTransport {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        &mut self.buffers
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        if self.cancel.is_cancelled() {
+            return Err(ureq::Error::Io(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "request cancelled",
+            )));
+        }
+        let limit = timeout.not_zero().map(|d| *d);
+        let _ = self.stream.set_write_timeout(limit);
+        let output = &self.buffers.output()[..amount];
+        match self.stream.write_all(output) {
+            Ok(()) => Ok(()),
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::TimedOut | io::ErrorKind::WouldBlock
+                ) =>
+            {
+                Err(ureq::Error::Timeout(timeout.reason))
+            }
+            Err(e) => Err(ureq::Error::Io(e)),
+        }
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let deadline = timeout.not_zero().map(|d| Instant::now() + *d);
+        loop {
+            if self.cancel.is_cancelled() {
+                return Err(ureq::Error::Io(io::Error::new(
+                    io::ErrorKind::Interrupted,
+                    "request cancelled",
+                )));
+            }
+            let slice = match deadline {
+                Some(end) => {
+                    let Some(remaining) = end.checked_duration_since(Instant::now()) else {
+                        return Err(ureq::Error::Timeout(timeout.reason));
+                    };
+                    remaining.min(READ_SLICE)
+                }
+                None => READ_SLICE,
+            };
+            let _ = self
+                .stream
+                .set_read_timeout(Some(slice.max(Duration::from_millis(1))));
+            let input = self.buffers.input_append_buf();
+            match self.stream.read(input) {
+                Ok(amount) => {
+                    self.buffers.input_appended(amount);
+                    return Ok(amount > 0);
+                }
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::TimedOut
+                            | io::ErrorKind::WouldBlock
+                            | io::ErrorKind::Interrupted
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return Err(ureq::Error::Io(e)),
+            }
+        }
+    }
+
+    fn is_open(&mut self) -> bool {
+        false
+    }
+}
+
+fn build_agent(
+    endpoint: &ApiEndpoint,
+    timeout: Duration,
+    cancel: Arc<RequestCancel>,
+) -> ureq::Agent {
     let mut builder = ureq::Agent::config_builder()
         .user_agent(USER_AGENT)
         .timeout_connect(Some(Duration::from_secs(10).min(timeout)))
@@ -219,7 +438,12 @@ fn build_agent(endpoint: &ApiEndpoint, timeout: Duration) -> ureq::Agent {
     if endpoint.is_loopback() {
         builder = builder.proxy(None);
     }
-    builder.build().into()
+    let config = builder.build();
+    let connector =
+        ().chain(ConnectProxyConnector::default())
+            .chain(CancellableTcpConnector { cancel })
+            .chain(RustlsConnector::default());
+    ureq::Agent::with_parts(config, connector, DefaultResolver::default())
 }
 
 fn read_bounded(mut reader: impl Read, limit: u64) -> std::io::Result<Vec<u8>> {
@@ -624,6 +848,9 @@ impl ApiChatEngine {
                 }),
             };
             body.insert("tool_choice".into(), tool_choice);
+            if matches!(choice, ToolChoice::Required | ToolChoice::Named(_)) {
+                body.insert("parallel_tool_calls".into(), json!(false));
+            }
         }
         Value::Object(body)
     }
@@ -660,14 +887,14 @@ fn spawn_stream_request(
     auth: Option<ApiAuth>,
     timeout: Duration,
     body_bytes: Vec<u8>,
-    cancel: CancelHandle,
+    cancel: Arc<RequestCancel>,
 ) -> (mpsc::Receiver<StreamItem>, std::thread::JoinHandle<()>) {
     let (tx, rx) = mpsc::channel();
     let handle = std::thread::spawn(move || {
         if cancel.is_cancelled() {
             return;
         }
-        let agent = build_agent(&endpoint, timeout);
+        let agent = build_agent(&endpoint, timeout, cancel.clone());
         let mut req = agent
             .post(endpoint.chat_url())
             .header("Content-Type", "application/json")
@@ -678,10 +905,12 @@ fn spawn_stream_request(
         let resp = match req.send(&body_bytes[..]) {
             Ok(resp) => resp,
             Err(error) => {
-                let _ = tx.send(StreamItem::Error(StreamError::Api(ApiError::Transport {
-                    url: endpoint.chat_url().to_string(),
-                    message: error.to_string(),
-                })));
+                if !cancel.is_cancelled() {
+                    let _ = tx.send(StreamItem::Error(StreamError::Api(ApiError::Transport {
+                        url: endpoint.chat_url().to_string(),
+                        message: redact_auth(auth.as_ref(), error.to_string()),
+                    })));
+                }
                 return;
             }
         };
@@ -705,7 +934,7 @@ fn spawn_stream_request(
                 StreamError::Api(ApiError::Http {
                     url: endpoint.chat_url().to_string(),
                     status,
-                    message: extract_error_message(&text),
+                    message: redact_auth(auth.as_ref(), extract_error_message(&text)),
                 })
             };
             let _ = tx.send(StreamItem::Error(err));
@@ -715,10 +944,12 @@ fn spawn_stream_request(
             let body = match read_bounded(resp.into_body().into_reader(), JSON_BODY_LIMIT) {
                 Ok(body) => body,
                 Err(error) => {
-                    let _ = tx.send(StreamItem::Error(StreamError::Api(ApiError::Transport {
-                        url: endpoint.chat_url().to_string(),
-                        message: error.to_string(),
-                    })));
+                    if !cancel.is_cancelled() {
+                        let _ = tx.send(StreamItem::Error(StreamError::Api(ApiError::Transport {
+                            url: endpoint.chat_url().to_string(),
+                            message: redact_auth(auth.as_ref(), error.to_string()),
+                        })));
+                    }
                     return;
                 }
             };
@@ -751,10 +982,12 @@ fn spawn_stream_request(
             {
                 Ok(n) => n,
                 Err(error) => {
-                    let _ = tx.send(StreamItem::Error(StreamError::Api(ApiError::Transport {
-                        url: endpoint.chat_url().to_string(),
-                        message: error.to_string(),
-                    })));
+                    if !cancel.is_cancelled() {
+                        let _ = tx.send(StreamItem::Error(StreamError::Api(ApiError::Transport {
+                            url: endpoint.chat_url().to_string(),
+                            message: redact_auth(auth.as_ref(), error.to_string()),
+                        })));
+                    }
                     return;
                 }
             };
@@ -876,7 +1109,12 @@ fn finalize_tool_calls(
     }
     let mut valid_records = Vec::new();
     let mut error_records = Vec::new();
-    for (_, raw) in pending {
+    let max_calls = if matches!(choice, ToolChoice::Required | ToolChoice::Named(_)) {
+        1
+    } else {
+        usize::MAX
+    };
+    for (_, raw) in pending.into_iter().take(max_calls) {
         let call_id = if raw.id.is_empty() {
             let id = format!("call_api_{}", *next_synth_id);
             *next_synth_id += 1;
@@ -1025,12 +1263,13 @@ impl ChatEngine for ApiChatEngine {
             return Ok(outcome);
         }
 
+        let req_cancel = Arc::new(RequestCancel::default());
         let (rx, worker) = spawn_stream_request(
             self.endpoint.clone(),
             self.auth.clone(),
             self.timeout,
             body_bytes,
-            self.cancel.clone(),
+            req_cancel.clone(),
         );
 
         let mut pending_calls: BTreeMap<usize, PendingToolCall> = BTreeMap::new();
@@ -1050,6 +1289,7 @@ impl ChatEngine for ApiChatEngine {
 
         loop {
             if self.cancel.is_cancelled() {
+                req_cancel.cancel();
                 cancelled = true;
                 break;
             }
@@ -1057,6 +1297,7 @@ impl ChatEngine for ApiChatEngine {
                 Ok(StreamItem::Chunk(chunk)) => {
                     if let Some(error) = chunk.get("error") {
                         let raw = error.to_string();
+                        req_cancel.cancel();
                         drop(rx);
                         let _ = worker.join();
                         if is_context_full_error(400, &raw) {
@@ -1067,7 +1308,7 @@ impl ChatEngine for ApiChatEngine {
                             });
                         }
                         return Err(EngineError::Backend(Box::new(ApiError::Protocol(
-                            extract_error_message(&raw),
+                            redact_auth(self.auth.as_ref(), extract_error_message(&raw)),
                         ))));
                     }
                     parse_usage(&chunk, &mut usage_snapshot);
@@ -1286,8 +1527,7 @@ mod tests {
     use super::*;
     use nosh_engine::SamplingParams;
     use std::io::Write;
-    use std::net::TcpListener;
-    use std::sync::{Arc, Mutex};
+    use std::net::{SocketAddr, TcpListener};
 
     struct RecordedRequest {
         method: String,
@@ -1305,10 +1545,15 @@ mod tests {
             delay: Duration,
             rest: Vec<String>,
         },
+        SilentPrefill {
+            disconnect_tx: mpsc::Sender<()>,
+        },
     }
 
     struct MockApiServer {
+        addr: SocketAddr,
         base_url: String,
+        stop: Arc<AtomicBool>,
         requests: Arc<Mutex<Vec<RecordedRequest>>>,
         handle: Option<std::thread::JoinHandle<()>>,
     }
@@ -1317,14 +1562,26 @@ mod tests {
         fn start(responses: Vec<ScriptedResponse>) -> Self {
             let listener = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = listener.local_addr().unwrap();
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_flag = stop.clone();
             let requests = Arc::new(Mutex::new(Vec::new()));
             let recorded = requests.clone();
             let handle = std::thread::spawn(move || {
                 for response in responses {
+                    if stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
                     let Ok((mut stream, _)) = listener.accept() else {
                         break;
                     };
-                    let request = read_http_request(&mut stream);
+                    if stop_flag.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                    let Ok(request) = read_http_request(&mut stream) else {
+                        break;
+                    };
                     recorded.lock().unwrap().push(request);
                     match response {
                         ScriptedResponse::Json(status, value) => {
@@ -1359,7 +1616,13 @@ mod tests {
                             let _ = stream.write_all(header.as_bytes());
                             let _ = stream.write_all(format!("data: {first}\n\n").as_bytes());
                             let _ = stream.flush();
-                            std::thread::sleep(delay);
+                            let end = Instant::now() + delay;
+                            while Instant::now() < end && !stop_flag.load(Ordering::SeqCst) {
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                            if stop_flag.load(Ordering::SeqCst) {
+                                break;
+                            }
                             for event in rest {
                                 if stream
                                     .write_all(format!("data: {event}\n\n").as_bytes())
@@ -1371,13 +1634,53 @@ mod tests {
                             let _ = stream.write_all(b"data: [DONE]\n\n");
                             let _ = stream.flush();
                         }
+                        ScriptedResponse::SilentPrefill { disconnect_tx } => {
+                            // Hold the connection without writing any response bytes until
+                            // the client shuts down/closes its socket.
+                            let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+                            let mut buf = [0u8; 16];
+                            let deadline = Instant::now() + Duration::from_secs(5);
+                            while Instant::now() < deadline && !stop_flag.load(Ordering::SeqCst) {
+                                match stream.read(&mut buf) {
+                                    Ok(0) => {
+                                        let _ = disconnect_tx.send(());
+                                        break;
+                                    }
+                                    Ok(_) => continue,
+                                    Err(e)
+                                        if matches!(
+                                            e.kind(),
+                                            io::ErrorKind::TimedOut
+                                                | io::ErrorKind::WouldBlock
+                                                | io::ErrorKind::Interrupted
+                                        ) =>
+                                    {
+                                        continue;
+                                    }
+                                    Err(_) => {
+                                        let _ = disconnect_tx.send(());
+                                        break;
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             });
             Self {
+                addr,
                 base_url: format!("http://{addr}/v1"),
+                stop,
                 requests,
                 handle: Some(handle),
+            }
+        }
+
+        fn shutdown(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
             }
         }
 
@@ -1397,16 +1700,19 @@ mod tests {
 
     impl Drop for MockApiServer {
         fn drop(&mut self) {
-            if let Some(handle) = self.handle.take() {
-                let _ = handle.join();
-            }
+            self.shutdown();
         }
     }
 
-    fn read_http_request(stream: &mut std::net::TcpStream) -> RecordedRequest {
-        let mut reader = BufReader::new(stream.try_clone().unwrap());
+    fn read_http_request(stream: &mut TcpStream) -> io::Result<RecordedRequest> {
+        let mut reader = BufReader::new(stream.try_clone()?);
         let mut request_line = String::new();
-        reader.read_line(&mut request_line).unwrap();
+        if reader.read_line(&mut request_line)? == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "empty request",
+            ));
+        }
         let mut parts = request_line.split_whitespace();
         let method = parts.next().unwrap_or("").to_string();
         let path = parts.next().unwrap_or("").to_string();
@@ -1414,7 +1720,9 @@ mod tests {
         let mut content_length = 0usize;
         loop {
             let mut line = String::new();
-            reader.read_line(&mut line).unwrap();
+            if reader.read_line(&mut line)? == 0 {
+                break;
+            }
             let trimmed = line.trim_end_matches(['\r', '\n']);
             if trimmed.is_empty() {
                 break;
@@ -1430,19 +1738,19 @@ mod tests {
         }
         let mut body_bytes = vec![0u8; content_length];
         if content_length > 0 {
-            reader.read_exact(&mut body_bytes).unwrap();
+            reader.read_exact(&mut body_bytes)?;
         }
         let body = if body_bytes.is_empty() {
             Value::Null
         } else {
             serde_json::from_slice(&body_bytes).unwrap_or(Value::Null)
         };
-        RecordedRequest {
+        Ok(RecordedRequest {
             method,
             path,
             headers,
             body,
-        }
+        })
     }
 
     fn setup(base_url: String, model: &str) -> ApiSetup {
@@ -1762,5 +2070,140 @@ mod tests {
             .step(sid, vec![Message::User("two".into())], &mut |_| {})
             .unwrap_err();
         assert!(err.to_string().contains("tool_choice=none"), "{err}");
+    }
+
+    #[test]
+    fn error_messages_redact_bearer_token_in_http_and_sse_paths() {
+        let token = "sk-live-secret-token-98765";
+        let server = MockApiServer::start(vec![
+            ScriptedResponse::Json(
+                401,
+                json!({"error": {"message": format!("Invalid API key: {token}")}}),
+            ),
+            ScriptedResponse::Sse(vec![
+                json!({"error": {"message": format!("Rejected bearer {token}")}}).to_string(),
+            ]),
+        ]);
+        let mut engine =
+            ApiChatEngine::connect(&setup(server.base_url.clone(), "test-model")).unwrap();
+        engine.auth = Some(ApiAuth {
+            token: token.into(),
+            source: "TEST_KEY".into(),
+        });
+        let sid = engine
+            .open(SessionSpec {
+                label: "test".into(),
+                system: "sys".into(),
+                tools: vec![],
+                thinking: false,
+                sampling: SamplingParams::default(),
+                max_new_tokens: 64,
+            })
+            .unwrap();
+
+        let http_err = engine
+            .step(sid, vec![Message::User("one".into())], &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(!http_err.contains(token), "{http_err}");
+        assert!(http_err.contains("<redacted>"), "{http_err}");
+
+        engine.rewind(sid, 0).unwrap();
+        let sse_err = engine
+            .step(sid, vec![Message::User("two".into())], &mut |_| {})
+            .unwrap_err()
+            .to_string();
+        assert!(!sse_err.contains(token), "{sse_err}");
+        assert!(sse_err.contains("<redacted>"), "{sse_err}");
+    }
+
+    #[test]
+    fn forced_tool_choice_disables_parallel_calls_and_returns_at_most_one_call() {
+        let server = MockApiServer::start(vec![ScriptedResponse::Sse(vec![
+            json!({
+                "choices":[{
+                    "index":0,
+                    "delta":{
+                        "tool_calls":[
+                            {"index":0,"id":"c1","type":"function","function":{"name":"exec","arguments":"{\"command\":\"pwd\"}"}},
+                            {"index":1,"id":"c2","type":"function","function":{"name":"exec","arguments":"{\"command\":\"ls\"}"}}
+                        ]
+                    },
+                    "finish_reason":"tool_calls"
+                }]
+            })
+            .to_string(),
+        ])]);
+        let mut engine =
+            ApiChatEngine::connect(&setup(server.base_url.clone(), "test-model")).unwrap();
+        let sid = engine
+            .open(SessionSpec {
+                label: "test".into(),
+                system: "sys".into(),
+                tools: vec![nosh_core::tools::exec_spec()],
+                thinking: false,
+                sampling: SamplingParams::default(),
+                max_new_tokens: 64,
+            })
+            .unwrap();
+        engine.set_tool_choice(sid, ToolChoice::Required).unwrap();
+        let out = engine
+            .step(sid, vec![Message::User("run".into())], &mut |_| {})
+            .unwrap();
+        assert_eq!(out.tool_calls.len(), 1);
+        assert_eq!(out.tool_calls[0].str_arg("command"), Some("pwd"));
+        let reqs = server.requests();
+        assert_eq!(reqs[0].body["tool_choice"], "required");
+        assert_eq!(reqs[0].body["parallel_tool_calls"], false);
+    }
+
+    #[test]
+    fn cancellation_during_prefill_closes_transport_and_isolates_next_request() {
+        let (disconnect_tx, disconnect_rx) = mpsc::channel();
+        let server = MockApiServer::start(vec![
+            ScriptedResponse::SilentPrefill { disconnect_tx },
+            ScriptedResponse::Sse(vec![
+                json!({"choices":[{"index":0,"delta":{"content":"next ok"},"finish_reason":"stop"}]})
+                    .to_string(),
+            ]),
+        ]);
+        let mut engine =
+            ApiChatEngine::connect(&setup(server.base_url.clone(), "test-model")).unwrap();
+        let sid = engine
+            .open(SessionSpec {
+                label: "test".into(),
+                system: "sys".into(),
+                tools: vec![],
+                thinking: false,
+                sampling: SamplingParams::default(),
+                max_new_tokens: 64,
+            })
+            .unwrap();
+        let cancel = engine.cancel_handle();
+        let trigger = cancel.clone();
+        let timer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(80));
+            trigger.cancel();
+        });
+        let started = Instant::now();
+        let out = engine
+            .step(sid, vec![Message::User("slow".into())], &mut |_| {})
+            .unwrap();
+        timer.join().unwrap();
+        assert_eq!(out.stop, StopReason::Cancelled);
+        assert!(started.elapsed() < Duration::from_secs(2));
+        // Server must observe transport disconnect promptly instead of hanging on the slot.
+        disconnect_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancelled request should close its TCP connection");
+
+        // Resetting CancelHandle starts a clean follow-up request.
+        cancel.reset();
+        engine.rewind(sid, 0).unwrap();
+        let next = engine
+            .step(sid, vec![Message::User("next".into())], &mut |_| {})
+            .unwrap();
+        assert_eq!(next.stop, StopReason::EndOfTurn);
+        assert_eq!(next.text, "next ok");
     }
 }

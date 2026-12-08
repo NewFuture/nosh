@@ -2,10 +2,12 @@
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
 use serde_json::{Value, json};
 
@@ -17,7 +19,9 @@ struct RecordedRequest {
 }
 
 struct MockServer {
+    addr: SocketAddr,
     base_url: String,
+    stop: Arc<AtomicBool>,
     requests: Arc<Mutex<Vec<RecordedRequest>>>,
     handle: Option<std::thread::JoinHandle<()>>,
 }
@@ -26,14 +30,26 @@ impl MockServer {
     fn start(replies: Vec<Vec<Value>>) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = stop.clone();
         let requests = Arc::new(Mutex::new(Vec::new()));
         let sink = requests.clone();
         let handle = std::thread::spawn(move || {
             for chunks in replies {
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
                 let Ok((mut stream, _)) = listener.accept() else {
                     break;
                 };
-                let request = read_request(&mut stream);
+                if stop_flag.load(Ordering::SeqCst) {
+                    break;
+                }
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+                let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+                let Ok(request) = read_request(&mut stream) else {
+                    break;
+                };
                 sink.lock().unwrap().push(request);
                 let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
                 let _ = stream.write_all(header.as_bytes());
@@ -47,32 +63,43 @@ impl MockServer {
             }
         });
         Self {
+            addr,
             base_url: format!("http://{addr}/v1"),
+            stop,
             requests,
             handle: Some(handle),
         }
     }
 
-    fn take_requests(&mut self) -> Vec<RecordedRequest> {
+    fn shutdown(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(&self.addr, Duration::from_millis(200));
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
+    }
+
+    fn take_requests(&mut self) -> Vec<RecordedRequest> {
+        self.shutdown();
         std::mem::take(&mut *self.requests.lock().unwrap())
     }
 }
 
 impl Drop for MockServer {
     fn drop(&mut self) {
-        if let Some(handle) = self.handle.take() {
-            let _ = handle.join();
-        }
+        self.shutdown();
     }
 }
 
-fn read_request(stream: &mut std::net::TcpStream) -> RecordedRequest {
-    let mut reader = BufReader::new(stream.try_clone().unwrap());
+fn read_request(stream: &mut TcpStream) -> std::io::Result<RecordedRequest> {
+    let mut reader = BufReader::new(stream.try_clone()?);
     let mut line = String::new();
-    reader.read_line(&mut line).unwrap();
+    if reader.read_line(&mut line)? == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "empty request",
+        ));
+    }
     let mut parts = line.split_whitespace();
     let method = parts.next().unwrap_or("").to_string();
     let path = parts.next().unwrap_or("").to_string();
@@ -80,7 +107,9 @@ fn read_request(stream: &mut std::net::TcpStream) -> RecordedRequest {
     let mut content_length = 0usize;
     loop {
         line.clear();
-        reader.read_line(&mut line).unwrap();
+        if reader.read_line(&mut line)? == 0 {
+            break;
+        }
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
@@ -96,19 +125,19 @@ fn read_request(stream: &mut std::net::TcpStream) -> RecordedRequest {
     }
     let mut body_bytes = vec![0u8; content_length];
     if content_length > 0 {
-        reader.read_exact(&mut body_bytes).unwrap();
+        reader.read_exact(&mut body_bytes)?;
     }
     let body = if body_bytes.is_empty() {
         Value::Null
     } else {
         serde_json::from_slice(&body_bytes).unwrap_or(Value::Null)
     };
-    RecordedRequest {
+    Ok(RecordedRequest {
         method,
         path,
         headers,
         body,
-    }
+    })
 }
 
 fn nosh(home: &Path) -> Command {
@@ -276,10 +305,49 @@ fn missing_api_key_env_and_missing_model_fail_explicitly() {
     let stderr = String::from_utf8_lossy(&missing_auth.stderr);
     assert!(stderr.contains("NOSH_TEST_UNSET_KEY"), "{stderr}");
 
-    let missing_model = nosh(home.path())
+    let empty_home = tempfile::tempdir().unwrap();
+    let missing_model = nosh(empty_home.path())
         .env("NOSH_API_BASE", "http://127.0.0.1:1/v1")
         .args(["-s", "list files"])
         .output()
         .unwrap();
     assert_eq!(missing_model.status.code(), Some(2));
+    assert!(
+        String::from_utf8_lossy(&missing_model.stderr).contains("model id"),
+        "{}",
+        String::from_utf8_lossy(&missing_model.stderr)
+    );
+}
+
+#[test]
+fn env_api_base_honors_model_id_from_config() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[model]\nid = \"my-server-model\"\n",
+    )
+    .unwrap();
+    let mut server = MockServer::start(vec![vec![json!({
+        "choices":[{
+            "index":0,
+            "delta":{"content":"pwd"},
+            "finish_reason":"stop"
+        }],
+        "usage":{"prompt_tokens":10,"completion_tokens":1,"total_tokens":11}
+    })]]);
+
+    let output = nosh(home.path())
+        .env("NOSH_API_BASE", &server.base_url)
+        .args(["--offline", "-s", "print working directory"])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "pwd");
+    let reqs = server.take_requests();
+    assert_eq!(reqs.len(), 1);
+    assert_eq!(reqs[0].body["model"], "my-server-model");
 }

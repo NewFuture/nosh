@@ -308,7 +308,7 @@ fn engine_setup_with_cuda(
             .model
             .clone()
             .or(env_model_id)
-            .or_else(|| cfg_has_api.then(|| cfg.model_id.clone()).flatten())
+            .or_else(|| cfg.model_id.clone())
             .map(|id| id.trim().to_string())
             .filter(|id| !id.is_empty());
         let backend = match (endpoint, cfg.api_key_env.clone(), api_model.clone()) {
