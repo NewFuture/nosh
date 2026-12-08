@@ -8,6 +8,8 @@ fn nosh() -> Command {
     c.env("NOSH_HOME", std::env::temp_dir().join("nosh-cli-test-home"));
     c.env_remove("NOSH_MODEL");
     c.env_remove("NOSH_MODEL_PATH");
+    c.env_remove("NOSH_API_BASE");
+    c.env_remove("NOSH_API_KEY");
     c
 }
 

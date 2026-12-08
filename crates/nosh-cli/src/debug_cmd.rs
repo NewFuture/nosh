@@ -59,6 +59,10 @@ fn memory_text(value: Option<f64>) -> String {
 }
 
 pub fn run(cmd: DebugCmd, setup: &crate::engine::EngineSetup) -> i32 {
+    if !matches!(setup.backend, Ok(crate::engine::EngineBackend::Local)) {
+        eprintln!("nosh: debug subcommands only support local models");
+        return 1;
+    }
     let device = match &setup.device {
         Ok(device) => *device,
         Err(error) => {

@@ -64,6 +64,60 @@ pub fn run(cfg: &Config, setup: &EngineSetup) -> i32 {
         std::env::consts::ARCH
     );
 
+    if !matches!(setup.backend, Ok(engine::EngineBackend::Local)) {
+        match &setup.backend {
+            Err(error) => {
+                problems += 1;
+                bad("backend", error);
+            }
+            Ok(engine::EngineBackend::Api(api)) => {
+                ok("backend", "api (OpenAI-compatible Chat Completions)");
+                ok("endpoint", api.endpoint.chat_url());
+                ok("model", &api.model);
+                match crate::api_engine::ApiAuth::resolve(api.api_key_env.as_deref()) {
+                    Ok(Some(auth)) => ok("auth", &format!("Bearer token from {}", auth.source())),
+                    Ok(None) => ok("auth", "none"),
+                    Err(error) => {
+                        problems += 1;
+                        bad("auth", &error);
+                    }
+                }
+                if net::is_offline() {
+                    ok(
+                        "offline",
+                        tr!(
+                            "离线模式：仅禁用本地模型库下载，不限制 API 后端",
+                            "offline mode: blocks local hub downloads only; API backend allowed"
+                        ),
+                    );
+                } else {
+                    ok("offline", tr!("未开启", "off"));
+                }
+            }
+            Ok(engine::EngineBackend::Local) => unreachable!(),
+        }
+        match &cfg.path {
+            Some(p) if p.exists() => {
+                if cfg.warnings.is_empty() {
+                    ok("config", &p.display().to_string());
+                } else {
+                    warn(
+                        "config",
+                        &format!("{} · {} warning(s)", p.display(), cfg.warnings.len()),
+                    );
+                    cfg.print_warnings();
+                }
+            }
+            Some(p) => ok(
+                "config",
+                &format!("{} (not present; defaults)", p.display()),
+            ),
+            None => {}
+        }
+        ok("mode", cfg.approval.as_str());
+        return if problems == 0 { 0 } else { 1 };
+    }
+
     let (feats, usable) = cpu_features();
     let cores = std::thread::available_parallelism()
         .map(|n| n.get())

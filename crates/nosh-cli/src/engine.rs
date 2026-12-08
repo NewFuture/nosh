@@ -19,8 +19,15 @@ pub struct Installation {
 }
 
 #[derive(Clone)]
+pub enum EngineBackend {
+    Local,
+    Api(crate::api_engine::ApiSetup),
+}
+
+#[derive(Clone)]
 pub struct EngineSetup {
     pub theme: nosh_shell::theme::ThemeHandle,
+    pub backend: Result<EngineBackend, String>,
     pub device: Result<nosh_llm::InferenceDevice, String>,
     pub model_id: Result<Option<String>, String>,
     pub explicit_model: bool,
@@ -341,23 +348,44 @@ fn select_first_model(
 /// found (not when the configured one cannot be resolved) and downloads are
 /// allowed and were not declined.
 fn first_download_needed(setup: &EngineSetup) -> Result<bool, EngineLoadError> {
+    if !matches!(setup.backend, Ok(EngineBackend::Local)) {
+        return Ok(false);
+    }
     let missing = locate(setup)?.is_none();
     Ok(missing && !setup.no_download && !net::is_offline() && !declined_marker().exists())
 }
 
 /// Ordinary background assistance uses installed models only.
 pub fn load(setup: &EngineSetup, mode: LoadMode) -> Result<LoadedEngine, EngineLoadError> {
-    setup.selected_model()?;
     setup.check_cancelled()?;
-    let (engine, description, metadata) = if let Some(path) = std::env::var_os("NOSH_EVAL_WORKER") {
-        crate::eval_worker::connect(std::path::Path::new(&path), setup)?
-    } else {
-        let (engine, description, metadata) = load_local(setup, mode)?;
-        (
-            Box::new(engine) as Box<dyn nosh_engine::ChatEngine>,
-            description,
-            metadata,
-        )
+    let (engine, description, metadata) = match &setup.backend {
+        Err(reason) => return Err(EngineLoadError::Failed(reason.clone())),
+        Ok(EngineBackend::Api(api)) => {
+            if std::env::var_os("NOSH_EVAL_WORKER").is_some() {
+                return Err(EngineLoadError::Failed(
+                    "evaluation worker only supports local models; unset NOSH_EVAL_WORKER to use the API backend".into(),
+                ));
+            }
+            let (engine, description, metadata) = load_api(api)?;
+            (
+                Box::new(engine) as Box<dyn nosh_engine::ChatEngine>,
+                description,
+                metadata,
+            )
+        }
+        Ok(EngineBackend::Local) => {
+            setup.selected_model()?;
+            if let Some(path) = std::env::var_os("NOSH_EVAL_WORKER") {
+                crate::eval_worker::connect(std::path::Path::new(&path), setup)?
+            } else {
+                let (engine, description, metadata) = load_local(setup, mode)?;
+                (
+                    Box::new(engine) as Box<dyn nosh_engine::ChatEngine>,
+                    description,
+                    metadata,
+                )
+            }
+        }
     };
     let trace = std::env::var_os("NOSH_EVAL_TRACE").filter(|p| !p.is_empty());
     let engine =
@@ -367,6 +395,34 @@ pub fn load(setup: &EngineSetup, mode: LoadMode) -> Result<LoadedEngine, EngineL
         engine,
         description,
     })
+}
+
+pub(crate) fn load_api(
+    api: &crate::api_engine::ApiSetup,
+) -> Result<(crate::api_engine::ApiChatEngine, String, serde_json::Value), EngineLoadError> {
+    let engine = crate::api_engine::ApiChatEngine::connect(api)
+        .map_err(|error| EngineLoadError::Failed(error.to_string()))?;
+    let info = engine.info();
+    let auth = info
+        .auth_source
+        .as_deref()
+        .map(|source| format!(" · auth {source}"))
+        .unwrap_or_default();
+    let description = format!(
+        "api · {} · {} · ctx {}{auth}",
+        info.model, info.endpoint, info.context_length
+    );
+    let metadata = serde_json::json!({
+        "backend": "api",
+        "protocol": "openai_chat_completions",
+        "model": info.model,
+        "endpoint": info.endpoint,
+        "device": "api",
+        "context_length": info.context_length,
+        "auth_source": info.auth_source,
+        "load_s": info.load_secs,
+    });
+    Ok((engine, description, metadata))
 }
 
 struct ModelProgress<'a> {
@@ -591,6 +647,7 @@ mod tests {
     fn setup(model_path: PathBuf) -> EngineSetup {
         EngineSetup {
             theme: Default::default(),
+            backend: Ok(EngineBackend::Local),
             device: Ok(nosh_llm::InferenceDevice::Cpu),
             model_id: Ok(None),
             explicit_model: true,
