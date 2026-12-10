@@ -4,6 +4,7 @@
 
 mod abbr_cmd;
 mod agent_cmd;
+mod api_engine;
 mod config;
 mod debug_cmd;
 mod doctor;
@@ -117,13 +118,13 @@ struct GlobalOpts {
     /// Inference device: auto (default; available CUDA memory), cpu, cuda or cuda:N.
     #[arg(long, global = true, value_name = "DEVICE")]
     device: Option<nosh_llm::InferenceDevice>,
-    /// Never touch the network.
+    /// Never touch the network for model downloads or hub probes.
     #[arg(long, global = true)]
     offline: bool,
     /// Use this GGUF file (or directory) instead of the model store.
     #[arg(long, global = true, value_name = "PATH")]
     model_path: Option<std::path::PathBuf>,
-    /// Model id from the registry.
+    /// Model id (local registry ID or configured API model name).
     #[arg(long, global = true, value_name = "ID")]
     model: Option<String>,
     /// Do not download a missing model.
@@ -279,38 +280,91 @@ fn engine_setup_with_cuda(
     cfg: &config::Config,
     allow_cuda: bool,
 ) -> engine::EngineSetup {
-    let model_path = cli.global.model_path.clone().or_else(|| {
-        std::env::var_os("NOSH_MODEL_PATH")
-            .filter(|s| !s.is_empty())
-            .map(Into::into)
-            .or_else(|| cfg.model_path.clone())
-    });
-    let model_id = cli
-        .global
-        .model
-        .clone()
-        .or_else(|| std::env::var("NOSH_MODEL").ok().filter(|s| !s.is_empty()))
-        .or_else(|| cfg.model_id.clone());
-    let explicit_model = model_id.is_some() || model_path.is_some();
+    let env_api_base = std::env::var("NOSH_API_BASE")
+        .ok()
+        .filter(|s| !s.trim().is_empty());
+    let env_model_id = std::env::var("NOSH_MODEL").ok().filter(|s| !s.is_empty());
+    let cfg_has_api = matches!(&cfg.api_base, Ok(Some(_)) | Err(_));
+    let use_api = cli.global.model_path.is_none() && (env_api_base.is_some() || cfg_has_api);
+
     let device = cli
         .global
         .device
         .map(Ok)
         .unwrap_or_else(|| cfg.model_device.clone());
-    let model_id = match &device {
-        Ok(device) => model_defaults::select(
-            model_id,
-            model_path.is_some(),
-            if allow_cuda {
-                *device
-            } else {
-                nosh_llm::InferenceDevice::Cpu
+
+    let (backend, model_id, explicit_model, model_path) = if use_api {
+        let endpoint = match &env_api_base {
+            Some(url) => api_engine::ApiEndpoint::parse(url)
+                .map_err(|error| format!("NOSH_API_BASE: {error}")),
+            None => match &cfg.api_base {
+                Ok(Some(endpoint)) => Ok(endpoint.clone()),
+                Err(error) => Err(error.clone()),
+                Ok(None) => unreachable!("use_api checked api_base"),
             },
-        ),
-        Err(_) => Ok(model_id),
+        };
+        let api_model = cli
+            .global
+            .model
+            .clone()
+            .or(env_model_id)
+            .or_else(|| cfg.model_id.clone())
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty());
+        let backend = match (endpoint, cfg.api_key_env.clone(), api_model.clone()) {
+            (Err(error), _, _) | (_, Err(error), _) => Err(error),
+            (_, _, None) => Err(
+                "API backend requires a model id: set [model].id, NOSH_MODEL or --model ID".into(),
+            ),
+            (Ok(endpoint), Ok(api_key_env), Some(model)) => {
+                Ok(engine::EngineBackend::Api(api_engine::ApiSetup {
+                    endpoint,
+                    model,
+                    api_key_env,
+                    context_length: cfg.context_length,
+                    seed: cli.global.seed,
+                }))
+            }
+        };
+        let explicit = api_model.is_some();
+        (backend, Ok(api_model), explicit, None)
+    } else {
+        let model_path = cli.global.model_path.clone().or_else(|| {
+            std::env::var_os("NOSH_MODEL_PATH")
+                .filter(|s| !s.is_empty())
+                .map(Into::into)
+                .or_else(|| cfg.model_path.clone())
+        });
+        let model_id = cli
+            .global
+            .model
+            .clone()
+            .or(env_model_id)
+            .or_else(|| (!cfg_has_api).then(|| cfg.model_id.clone()).flatten());
+        let explicit_model = model_id.is_some() || model_path.is_some();
+        let model_id = match &device {
+            Ok(device) => model_defaults::select(
+                model_id,
+                model_path.is_some(),
+                if allow_cuda {
+                    *device
+                } else {
+                    nosh_llm::InferenceDevice::Cpu
+                },
+            ),
+            Err(_) => Ok(model_id),
+        };
+        (
+            Ok(engine::EngineBackend::Local),
+            model_id,
+            explicit_model,
+            model_path,
+        )
     };
+
     engine::EngineSetup {
         theme: nosh_shell::theme::ThemeHandle::new(cfg.theme.palette),
+        backend,
         device,
         model_id,
         explicit_model,
@@ -603,5 +657,36 @@ mod tests {
             assert_eq!(approval_mode(&cli, &cfg), ApprovalMode::Yolo);
         }
         assert!(Cli::try_parse_from(["nosh", "--auto", "--yolo"]).is_err());
+    }
+
+    #[test]
+    fn api_backend_selection_and_validation_are_explicit() {
+        let plain = Cli::try_parse_from(["nosh"]).unwrap();
+        let api_cfg = config::Config::parse(
+            "[model]\napi_base = 'http://127.0.0.1:8000/v1'\nid = 'benchmark'\n",
+        );
+        match engine_setup(&plain, &api_cfg).backend {
+            Ok(engine::EngineBackend::Api(api)) => {
+                assert_eq!(api.endpoint.display_base(), "http://127.0.0.1:8000/v1");
+                assert_eq!(api.model, "benchmark");
+            }
+            _ => panic!("expected API backend from config"),
+        }
+
+        // Missing model id fails explicitly instead of falling back to local.
+        let missing_model =
+            config::Config::parse("[model]\napi_base = 'http://127.0.0.1:8000/v1'\n");
+        assert!(engine_setup(&plain, &missing_model).backend.is_err());
+
+        // Invalid api_base fails explicitly instead of falling back to local.
+        let invalid_url = config::Config::parse("[model]\napi_base = 'not-a-url'\nid = 'm'\n");
+        assert!(engine_setup(&plain, &invalid_url).backend.is_err());
+
+        // Explicit --model-path still selects local GGUF inference.
+        let local_cli = Cli::try_parse_from(["nosh", "--model-path", "local.gguf"]).unwrap();
+        assert!(matches!(
+            engine_setup(&local_cli, &api_cfg).backend,
+            Ok(engine::EngineBackend::Local)
+        ));
     }
 }

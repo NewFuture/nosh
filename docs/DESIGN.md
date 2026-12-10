@@ -274,7 +274,7 @@ CLI 在启动线程前设置推理线程环境，并向 shell 登记原始值，
 
 ### 8.3 离线
 
-`--offline`、`NOSH_OFFLINE=1`、`HF_HUB_OFFLINE=1` 阻止 hub 下载与探测。可在联网机器下载后离线导入，不要求运行时网络服务；这不约束用户或 Agent 命令自身联网。
+`--offline`、`NOSH_OFFLINE=1`、`HF_HUB_OFFLINE=1` 阻止 hub 下载与探测。可在联网机器下载后离线导入，不要求运行时网络服务；这不约束用户、Agent 命令自身联网或已配置的外部 API 后端。
 
 ### 8.4 路径
 
@@ -385,8 +385,10 @@ restore_cwd = false
 conversation_idle_minutes = 30 # 1–1440
 
 [model]
-# id = "minicpm5-2b:q8_0"     # 显式固定；省略时按可用内存自动选择 Q8 / Q4
+# id = "minicpm5-2b:q8_0"     # 本地显式固定型号（省略按可用内存选 Q8/Q4）；配置 api_base 时为服务端模型名
 # path = "/opt/models/model.gguf"
+# api_base = "http://127.0.0.1:8000/v1" # 配置后改用 OpenAI 兼容 Chat Completions API 替换内置模型
+# api_key_env = "NOSH_API_KEY"          # 可选 Bearer token 环境变量名（本地无鉴权服务可省略）
 context_length = 8192         # 1024–32768
 device = "auto"               # auto | cpu | cuda | cuda:N
 thinking = "off"              # off | on
@@ -415,6 +417,7 @@ fallback_shell = "/bin/bash"
 | 用途 | 变量 |
 |---|---|
 | 路径与模型 | `NOSH_HOME`、`NOSH_MODEL`、`NOSH_MODEL_PATH` |
+| 外部 API 后端 | `NOSH_API_BASE`、`NOSH_API_KEY` |
 | 推理线程 | `CANDLE_NUM_THREADS`、`NOSH_RAYON_THREADS` |
 | 离线与禁用 AI | `NOSH_OFFLINE`、`HF_HUB_OFFLINE`、`NOSH_DISABLE_AI` |
 | 下载源 | `NOSH_ENDPOINT`、`HF_ENDPOINT`、`NOSH_REGION=cn\|global`、`HTTPS_PROXY` |

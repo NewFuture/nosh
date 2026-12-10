@@ -27,7 +27,8 @@ CLI 是装配入口；业务核心依赖引擎契约，不依赖具体推理或�
 |---|---|
 | 引擎 | [`nosh-engine`](../crates/nosh-engine/src/lib.rs) 定义 open / step / rewind / compact / close 和结构化事件；不含 tokenizer、special token 或 Candle 类型 |
 | 本地推理适配 | [`LocalChatEngine`](../crates/nosh-llm/src/local.rs) 实现引擎契约；`ModelSource` 接收模型 ID、预期架构、聊天格式、权重与 tokenizer 路径、结束 token 和采样默认值 |
-| 模型装配 | CLI 的 [`engine.rs`](../crates/nosh-cli/src/engine.rs) 查找或下载模型，并集中把 `ResolvedModel` 转成 `ModelSource`；普通加载和 debug 共用该转换，doctor 的设备检查只接收权重路径 |
+| 外部 API 适配 | [`ApiChatEngine`](../crates/nosh-cli/src/api_engine.rs) 在 CLI 边界实现 OpenAI 兼容 Chat Completions 的 `ChatEngine`（支持流式、工具调用、`ToolChoice`、取消与上下文压缩/回退），不把 HTTP 客户端引入 `nosh-core` 或 `nosh-llm` |
+| 模型装配 | CLI 的 [`engine.rs`](../crates/nosh-cli/src/engine.rs) 根据后端选择装配本地模型或外部 API 引擎，查找或下载本地模型并集中把 `ResolvedModel` 转成 `ModelSource`；普通加载和 debug 共用该转换，doctor 的设备检查只接收权重路径 |
 | Shell | [`EmbeddedShell`](../crates/nosh-shell/src/backend.rs) 持有共享 brush 会话；用户执行直连终端，Agent 执行采集输出；snapshot / resolve / parse 提供状态与解析 |
 | 风险与审批 | [`nosh-permissions`](../crates/nosh-permissions/src/lib.rs) 分析风险并计算 Allow / Ask / Deny；[`ApprovalChannel`](../crates/nosh-core/src/approval.rs) 负责审批交互，不由模型决定放行 |
 | 对话日志 | [`conversation.rs`](../crates/nosh-llm/src/conversation.rs) 管理编码、连续工具结果分组、回退与原子压缩；模型和 KV 留在 `local.rs` |

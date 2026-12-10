@@ -37,6 +37,8 @@ pub struct Config {
     pub conversation_idle_minutes: u64,
     pub model_id: Option<String>,
     pub model_path: Option<PathBuf>,
+    pub api_base: Result<Option<crate::api_engine::ApiEndpoint>, String>,
+    pub api_key_env: Result<Option<String>, String>,
     pub context_length: usize,
     pub model_device: Result<nosh_llm::InferenceDevice, String>,
     pub thinking: bool,
@@ -80,6 +82,8 @@ impl Default for Config {
             conversation_idle_minutes: 30,
             model_id: None,
             model_path: None,
+            api_base: Ok(None),
+            api_key_env: Ok(None),
             context_length: 8192,
             model_device: Ok(nosh_llm::InferenceDevice::Auto),
             thinking: false,
@@ -137,7 +141,15 @@ const KNOWN: &[(&str, &[&str])] = &[
     ),
     (
         "model",
-        &["id", "path", "context_length", "device", "thinking"],
+        &[
+            "id",
+            "path",
+            "api_base",
+            "api_key_env",
+            "context_length",
+            "device",
+            "thinking",
+        ],
     ),
     ("download", &["auto", "source_selection"]),
     (
@@ -436,6 +448,32 @@ impl Config {
         }
         c.model_id = r.str("model", "id");
         c.model_path = r.str("model", "path").map(|p| expand_home(&p));
+        if let Some(v) = r.get("model", "api_base") {
+            c.api_base = v
+                .as_str()
+                .ok_or_else(|| "model.api_base: expected a string".to_string())
+                .and_then(|s| {
+                    crate::api_engine::ApiEndpoint::parse(s)
+                        .map(Some)
+                        .map_err(|e| format!("model.api_base: {e}"))
+                });
+            if let Err(error) = &c.api_base {
+                r.warnings.push(error.clone());
+            }
+        }
+        if let Some(v) = r.get("model", "api_key_env") {
+            c.api_key_env = v
+                .as_str()
+                .ok_or_else(|| "model.api_key_env: expected a string".to_string())
+                .and_then(|s| {
+                    crate::api_engine::validate_env_name(s)
+                        .map(Some)
+                        .map_err(|e| format!("model.api_key_env: {e}"))
+                });
+            if let Err(error) = &c.api_key_env {
+                r.warnings.push(error.clone());
+            }
+        }
         if let Some(v) = r.int("model", "context_length", 1024, 32768) {
             c.context_length = v as usize;
         }
@@ -984,6 +1022,40 @@ on = true
         let config = Config::load_from(path);
         assert!(config.safety_error.is_some());
         assert!(config.warnings[0].contains("configuration must be a regular file"));
+    }
+
+    #[test]
+    fn api_backend_settings_are_validated_without_silent_fallback() {
+        let cfg = Config::parse(
+            r#"
+[model]
+id = "LFM3-1.7B"
+api_base = "http://127.0.0.1:8000/v1"
+api_key_env = "VLLM_API_KEY"
+"#,
+        );
+        assert!(cfg.warnings.is_empty(), "{:?}", cfg.warnings);
+        assert_eq!(cfg.model_id.as_deref(), Some("LFM3-1.7B"));
+        assert_eq!(
+            cfg.api_base
+                .as_ref()
+                .unwrap()
+                .as_ref()
+                .map(|ep| ep.display_base()),
+            Some("http://127.0.0.1:8000/v1")
+        );
+        assert_eq!(cfg.api_key_env, Ok(Some("VLLM_API_KEY".into())));
+
+        let invalid = Config::parse(
+            r#"
+[model]
+api_base = "http://user:pass@127.0.0.1:8000/v1"
+api_key_env = "BAD=NAME"
+"#,
+        );
+        assert!(invalid.api_base.is_err());
+        assert!(invalid.api_key_env.is_err());
+        assert_eq!(invalid.warnings.len(), 2, "{:?}", invalid.warnings);
     }
 
     #[test]
