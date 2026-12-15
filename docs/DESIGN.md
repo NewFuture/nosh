@@ -154,11 +154,15 @@ Agent 命令改变的 cwd 和环境默认保留，可配置任务结束后恢复
 
 `-c` 和脚本不下载或加载模型，不增加装饰输出。`-s` 只输出建议命令。`-a --json` 输出结构化事件，诊断留在 stderr；管道 stdin 作为附件时不开放命令执行，终端提问不读取管道。
 
+`-c` 的命令字符串之后，所有参数（包括 `--help`、`-s` 和 `--`）依次作为 `$0`、`$1` 等传入；nosh 自身的选项放在 `-c` 之前。标准输入中的命令支持反斜杠续行，不预读 `read` 或子进程的数据。脚本运行时错误在有位置时显示脚本名和行号，`cd` 访问目录失败时显示目标路径。
+
 `-a` 的管道附件与无显式描述时 `-s` 的 stdin 输入共用 1 MiB 字节上限，空输入不作为附件。读取失败在加载模型前报告并以退出码 2 结束，不把已经读取的部分当作完整输入继续运行；`-s` 已有显式描述时仍不读取 stdin。
 
 没有可用终端时，审批不会假装可交互或接受不可见输入。Agent 状态与退出码以 [`TaskStatus`](../crates/nosh-core/src/agent.rs) 为准。
 
 ### 4.6 平台
+
+Windows 下脚本文件（含 `source`）、`-c` 和标准输入中的命令将 CRLF 视为 LF，保留单独的 CR。脚本文件按字节流转换，由解析器处理解码错误；非交互执行遇到无效 UTF-8 时报告脚本名并以状态码 2 退出，不继续执行调用方的后续命令。此转换不适用于命令参数、`read` 读取的数据或子进程的标准流。
 
 支持 Linux / WSL、macOS，以及 Windows 10/11 x64 的原生 MSVC CPU 版。Windows 不依赖 WSL、Git Bash 或 PowerShell 作为解释器：Bash 语法、目录、变量、函数和别名仍由同一 brush 会话持有；原生 `.exe` 通过 Windows PATH/PATHEXT 查找，管道和标准流重定向走原生句柄。Windows 的 `cmd` / PowerShell 内建命令需显式调用对应程序，例如 `cmd.exe /d /c dir`，不把 `dir` 等名称伪装成 Bash 内建。Bash 中的 Windows 路径仍需遵守引号/转义规则，例如 `cd 'C:\work tree'`。
 
@@ -274,7 +278,7 @@ CLI 在启动线程前设置推理线程环境，并向 shell 登记原始值，
 
 ### 8.3 离线
 
-`--offline`、`NOSH_OFFLINE=1`、`HF_HUB_OFFLINE=1` 阻止 hub 下载与探测。可在联网机器下载后离线导入，不要求运行时网络服务；这不约束用户、Agent 命令自身联网或已配置的外部 API 后端。
+`--offline`、`NOSH_OFFLINE=1`、`HF_HUB_OFFLINE=1` 阻止 hub 下载与探测。可在联网机器运行 `nosh model pull <id>`，将 GGUF 与配套的 `tokenizer.json` 复制到离线机器的同一目录，再运行 `nosh model import <gguf>`。离线模式不约束用户、Agent 命令自身联网或已配置的外部 API 后端。
 
 ### 8.4 路径
 

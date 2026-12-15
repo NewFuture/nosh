@@ -857,10 +857,15 @@ impl EmbeddedShell {
 
     /// `nosh -c`: runs the command string with bash semantics and returns `$?`.
     pub fn run_dash_c(&mut self, command: &str) -> i32 {
+        let command = if cfg!(windows) {
+            command.replace("\r\n", "\n")
+        } else {
+            command.to_owned()
+        };
         self.environment_generation = self.environment_generation.wrapping_add(1);
         let rt = self.rt.clone();
         let mut sh = self.lock();
-        match rt.block_on(sh.run_dash_c_command(command.to_string())) {
+        match rt.block_on(sh.run_dash_c_command(command)) {
             Ok(_) => i32::from(sh.last_exit_status()),
             Err(e) => {
                 let _ = sh.display_error(&mut std::io::stderr(), &e);
@@ -906,13 +911,22 @@ impl EmbeddedShell {
         loop {
             let eof = !matches!(stdin.read(&mut byte), Ok(1));
             if !eof {
+                if cfg!(windows) && byte[0] == b'\n' && buf.last() == Some(&b'\r') {
+                    buf.pop();
+                }
                 buf.push(byte[0]);
                 if byte[0] != b'\n' {
                     continue;
                 }
             }
             let text = String::from_utf8_lossy(&buf).into_owned();
-            if !eof && matches!(self.parse(&text), Err(ref e) if crate::trigger::is_incomplete(e)) {
+            // Probe before the newline so the tokenizer can see a pending escape.
+            let probe = if text.ends_with("\\\n") {
+                &text[..text.len() - 1]
+            } else {
+                &text
+            };
+            if !eof && matches!(self.parse(probe), Err(ref e) if crate::trigger::is_incomplete(e)) {
                 continue;
             }
             buf.clear();

@@ -209,21 +209,10 @@ pub fn run(cfg: &Config, setup: &EngineSetup) -> i32 {
         ),
         Ok(None) => {
             problems += 1;
-            let name = entry
-                .as_ref()
-                .map(|e| e.display.clone())
-                .unwrap_or_default();
-            let id = entry
-                .as_ref()
-                .map(|entry| entry.id.as_str())
-                .unwrap_or("default");
-            bad(
-                "model",
-                &tr!(
-                    format!("{name} 未安装 · 运行 `nosh model pull {id}`"),
-                    format!("{name} not installed · run `nosh model pull {id}`")
-                ),
-            );
+            match &entry {
+                Ok(entry) => bad("model", &engine::missing_model(&entry.display, &entry.id)),
+                Err(error) => bad("model", &error.to_string()),
+            }
         }
         Err(e) => {
             problems += 1;

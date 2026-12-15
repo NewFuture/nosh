@@ -111,34 +111,38 @@ fn load_error(error: HubError) -> EngineLoadError {
     }
 }
 
+pub(crate) fn missing_model(name: &str, id: &str) -> String {
+    if net::is_offline() {
+        tr!(
+            format!(
+                "模型 {name} 未安装，且处于离线模式；在联网机器上运行 `nosh model pull {id}`，将 GGUF 和 tokenizer.json 一起复制到本机，再运行 `nosh model import <gguf>`"
+            ),
+            format!(
+                "model {name} is not installed and offline mode is on; run `nosh model pull {id}` on an online machine, copy the GGUF and tokenizer.json together, then run `nosh model import <gguf>` here"
+            )
+        )
+    } else {
+        tr!(
+            format!(
+                "模型 {name} 未安装；运行 `nosh model pull {id}` 或 `nosh model import <gguf>`"
+            ),
+            format!(
+                "model {name} is not installed; run `nosh model pull {id}` or `nosh model import <gguf>`"
+            )
+        )
+    }
+}
+
 fn downloadable_model(setup: &EngineSetup, hub: &ModelHub) -> Result<ModelEntry, EngineLoadError> {
     let entry = hub
         .registry()
         .lookup(setup.selected_model()?)
         .map_err(load_error)?
         .clone();
-    if setup.no_download {
-        return Err(EngineLoadError::NotReady(tr!(
-            format!(
-                "模型 {} 未安装；运行 `nosh model pull {}` 或 `nosh model import <gguf>`",
-                entry.display, entry.id
-            ),
-            format!(
-                "model {} is not installed; run `nosh model pull {}` or `nosh model import <gguf>`",
-                entry.display, entry.id
-            )
-        )));
-    }
-    if net::is_offline() {
-        return Err(EngineLoadError::NotReady(tr!(
-            format!(
-                "模型 {} 未安装，且处于离线模式；在联网机器上 `nosh model pull {}` 后用 `nosh model import` 导入",
-                entry.display, entry.id
-            ),
-            format!(
-                "model {} is not installed and offline mode is on; run `nosh model pull {}` elsewhere and `nosh model import` it",
-                entry.display, entry.id
-            )
+    if setup.no_download || net::is_offline() {
+        return Err(EngineLoadError::NotReady(missing_model(
+            &entry.display,
+            &entry.id,
         )));
     }
     Ok(entry)

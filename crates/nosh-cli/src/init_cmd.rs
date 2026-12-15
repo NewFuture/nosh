@@ -157,7 +157,7 @@ mod tests {
         let cli =
             crate::Cli::parse_modes_from(["nosh", "-c", "printf '%s' \"$0\"", "init"]).unwrap();
         assert!(cli.cmd.is_none());
-        assert_eq!(cli.rest, ["init"]);
+        assert_eq!(cli.command, ["printf '%s' \"$0\"", "init"]);
     }
 
     #[test]

@@ -1,9 +1,9 @@
 diff --git a/NOSH_COMPLETION_PATCH.md b/NOSH_COMPLETION_PATCH.md
 new file mode 100644
-index 0000000000000000000000000000000000000000..49b731a6abbcdbd611b6e78dab82160b06a39bc5
+index 0000000000000000000000000000000000000000..9ec1e945f828144d4a6d599c4e9030d0993b3a53
 --- /dev/null
 +++ b/NOSH_COMPLETION_PATCH.md
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,32 @@
 +# nosh completion delta
 +
 +Based on official `reubeno/brush` commit
@@ -33,8 +33,26 @@ index 0000000000000000000000000000000000000000..49b731a6abbcdbd611b6e78dab82160b
 +hashes, positional arguments and cwd. nosh owns snapshot size limits, workers,
 +process ownership, cancellation, health and cache policy.
 +
-+These APIs do not sandbox arbitrary programmable completion. No changes are
-+made to ordinary user command execution or the maintained parser's grammar.
++These APIs do not sandbox arbitrary programmable completion. The parser's
++grammar is unchanged. Windows script files normalize CRLF before parsing.
++Runtime diagnostics include script locations and failed directory paths.
+diff --git a/brush-builtins/src/cd.rs b/brush-builtins/src/cd.rs
+index fdae4ca69e5cf05d2fc1c95decfeb27807e1fe2d..c656fe1d315a64bca96556b40b7feeea4046e984 100644
+--- a/brush-builtins/src/cd.rs
++++ b/brush-builtins/src/cd.rs
+@@ -78,7 +78,11 @@ impl builtins::Command for CdCommand {
+                 return error::unimp("cd -e");
+             }
+ 
+-            target_dir = context.shell.absolute_path(target_dir).canonicalize()?;
++            target_dir = context
++                .shell
++                .absolute_path(&target_dir)
++                .canonicalize()
++                .map_err(|e| error::ErrorKind::DirectoryAccess(target_dir, e))?;
+         }
+ 
+         context.shell.set_working_dir(&target_dir)?;
 diff --git a/brush-builtins/src/fc.rs b/brush-builtins/src/fc.rs
 index 9f4695efddf861678d16c1f3f7c1f356bf3e9178..ea34432dadb53ae252baad1e764ad4a20ca97ee9 100644
 --- a/brush-builtins/src/fc.rs
@@ -811,6 +829,57 @@ index 9884a8c7b88a022a60c8e44c96b4a99e57e1b233..9b39a3d78d1ecedde694ade068fd8a30
                  },
              ]
          );
+diff --git a/brush-core/src/error.rs b/brush-core/src/error.rs
+index 4c0088a3cf4de53f5d0564f1a25dbcd7e0b9f957..a3437b2bec2e28d58f2a50e761c2c0a51897a834 100644
+--- a/brush-core/src/error.rs
++++ b/brush-core/src/error.rs
+@@ -103,6 +103,10 @@ pub enum ErrorKind {
+         actual: crate::env::EnvironmentScope,
+     },
+ 
++    /// A directory could not be accessed.
++    #[error("{0}: {1}")]
++    DirectoryAccess(PathBuf, #[source] std::io::Error),
++
+     /// The given path is not a directory.
+     #[error("not a directory: {0}")]
+     NotADirectory(PathBuf),
+@@ -364,7 +368,7 @@ impl From<&ErrorKind> for results::ExecutionExitCode {
+             ErrorKind::TestCommandParseError(..) => Self::InvalidUsage,
+             ErrorKind::FailedToExecuteCommand(..) => Self::CannotExecute,
+             ErrorKind::FunctionNameShadowsSpecialBuiltin { .. } => Self::InvalidUsage,
+-            ErrorKind::IoError(io_err) => io_err.into(),
++            ErrorKind::IoError(io_err) | ErrorKind::DirectoryAccess(_, io_err) => io_err.into(),
+             ErrorKind::BuiltinError(inner, ..) => inner.as_exit_code(),
+             _ => Self::GeneralError,
+         }
+@@ -420,7 +424,7 @@ impl Error {
+     /// Try to extract a reference to the underlying `std::io::Error`, if any.
+     pub fn as_io_error(&self) -> Option<&std::io::Error> {
+         match &self.kind {
+-            ErrorKind::IoError(io_err) => Some(io_err),
++            ErrorKind::IoError(io_err) | ErrorKind::DirectoryAccess(_, io_err) => Some(io_err),
+             ErrorKind::BuiltinError(inner, _) => inner.as_io_error(),
+             _ => None,
+         }
+diff --git a/brush-core/src/extensions.rs b/brush-core/src/extensions.rs
+index 487f89fc07e140e05b74746ed9d84221185674e0..a5559dd7e83e9959c53a4fc7a422eede638ea486 100644
+--- a/brush-core/src/extensions.rs
++++ b/brush-core/src/extensions.rs
+@@ -36,7 +36,12 @@ pub trait ErrorFormatter: Clone + Default + Send + Sync + 'static {
+         error: &error::Error,
+         shell: &Shell<impl extensions::ShellExtensions>,
+     ) -> String {
+-        let _ = shell;
++        if let Some(frame) = shell.call_stack().current_frame()
++            && frame.frame_type.is_script()
++            && let Some(pos) = &frame.current
++        {
++            return format!("{}:{}: {error:#}\n", frame.source_info.source, pos.line);
++        }
+         std::format!("error: {error:#}\n")
+     }
+ }
 diff --git a/brush-core/src/history.rs b/brush-core/src/history.rs
 index f5a6215f60ec5f0782efdd974eebf42e11d4485c..6d43023a498c22e5a7cc83e0260595d9dd2361e0 100644
 --- a/brush-core/src/history.rs
@@ -1553,12 +1622,39 @@ index 5c211f177df1c15f50eeab6150e179a2596a7a86..205d0cc64e96f8f2d973efcec31fd580
      ///
      /// # Arguments
 diff --git a/brush-core/src/shell/execution.rs b/brush-core/src/shell/execution.rs
-index bea89e399378cb191180c6dc3e677cadd9494b1a..03112b7f53a07516945eaede0965de2c46bdd9b6 100644
+index bea89e399378cb191180c6dc3e677cadd9494b1a..52ce12ec8106d3de911f05c12b7afad0027bf0d0 100644
 --- a/brush-core/src/shell/execution.rs
 +++ b/brush-core/src/shell/execution.rs
-@@ -9,9 +9,15 @@ use crate::{
+@@ -8,10 +8,42 @@ use crate::{
+     trace_categories,
  };
  
++#[cfg(windows)]
++struct ScriptReader<R>(std::io::BufReader<R>);
++
++#[cfg(windows)]
++impl<R: Read> Read for ScriptReader<R> {
++    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
++        use std::io::BufRead as _;
++
++        let n = self.0.read(buf)?;
++        let mut written = 0;
++        for i in 0..n {
++            if buf[i] == b'\r' && i + 1 < n && buf[i + 1] == b'\n' {
++                continue;
++            }
++            buf[written] = buf[i];
++            written += 1;
++        }
++        // A CR at the end of this chunk may pair with the next chunk's LF.
++        if buf[..written].ends_with(b"\r") && self.0.fill_buf()?.starts_with(b"\n") {
++            self.0.consume(1);
++            buf[written - 1] = b'\n';
++        }
++        Ok(written)
++    }
++}
++
  impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
 +    /// Sets host spawning for default execution, including completion and substitutions.
 +    pub fn set_process_spawner(&mut self, spawner: std::sync::Arc<crate::ProcessSpawner>) {
@@ -1572,8 +1668,23 @@ index bea89e399378cb191180c6dc3e677cadd9494b1a..03112b7f53a07516945eaede0965de2c
  
          params.process_group_policy = if self.options.enable_job_control {
              ProcessGroupPolicy::NewProcessGroup
+@@ -133,11 +165,10 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
+         params: &ExecutionParameters,
+         call_type: callstack::ScriptCallType,
+     ) -> Result<ExecutionResult, error::Error> {
+-        let mut reader = std::io::BufReader::new(file);
+-        let mut parser = brush_parser::Parser::new(&mut reader, &self.parser_options());
+-
+         tracing::debug!(target: trace_categories::PARSE, "Parsing sourced file: {}", source_info.source);
+-        let parse_result = parser.parse_program();
++        #[cfg(windows)]
++        let file = ScriptReader(std::io::BufReader::new(file));
++        let parse_result = self.parse(file);
+ 
+         let script_positional_args = args.map(Into::into);
+ 
 diff --git a/brush-core/src/shell/fs.rs b/brush-core/src/shell/fs.rs
-index e2a7fd663dc18b5722f7b703cfbf628bfb54d93e..1a54ae28a732f82949209abc63544ad13e9e84c0 100644
+index e2a7fd663dc18b5722f7b703cfbf628bfb54d93e..17eb0fd57c9d19c0d5bee4cf149d35cbf0489624 100644
 --- a/brush-core/src/shell/fs.rs
 +++ b/brush-core/src/shell/fs.rs
 @@ -8,7 +8,7 @@ use crate::{
@@ -1585,7 +1696,18 @@ index e2a7fd663dc18b5722f7b703cfbf628bfb54d93e..1a54ae28a732f82949209abc63544ad1
      variables,
  };
  
-@@ -126,8 +126,8 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
+@@ -28,7 +28,9 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
+                 }
+             }
+             Err(e) => {
+-                return Err(e.into());
++                return Err(
++                    error::ErrorKind::DirectoryAccess(target_dir.as_ref().to_owned(), e).into(),
++                );
+             }
+         }
+ 
+@@ -126,8 +128,8 @@ impl<SE: crate::extensions::ShellExtensions> crate::Shell<SE> {
          let path = self.env_str("PATH").unwrap_or_default();
          for one_dir in crate::sys::fs::split_paths(path.as_ref()) {
              let candidate_path = one_dir.join(candidate_name.as_ref());
