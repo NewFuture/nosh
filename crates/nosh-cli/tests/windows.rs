@@ -93,6 +93,81 @@ fn native_pipelines_redirections_and_script_paths_preserve_arguments() {
 }
 
 #[test]
+fn crlf_commands_preserve_control_flow_across_input_modes() {
+    let home = tempfile::tempdir().unwrap();
+    let script = "if true; then\r\n  echo a \\\r\nb\r\nfi\r\nexit 7\r\necho unreachable\r\n";
+    fs::write(home.path().join("test.sh"), script).unwrap();
+    for args in [
+        &["test.sh"][..],
+        &["-c", "source ./test.sh"],
+        &["-c", script],
+        &[],
+    ] {
+        let mut child = nosh(home.path())
+            .current_dir(home.path())
+            .args(args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        if args.is_empty() {
+            child
+                .stdin
+                .take()
+                .unwrap()
+                .write_all(script.as_bytes())
+                .unwrap();
+        }
+        let out = child.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(7), "{args:?}: {out:?}");
+        assert_eq!(out.stdout, b"a b\n");
+        assert!(out.stderr.is_empty());
+    }
+}
+
+#[test]
+fn invalid_script_encoding_stops_the_caller_and_identifies_the_script() {
+    let home = tempfile::tempdir().unwrap();
+    fs::write(
+        home.path().join("setup.sh"),
+        b"echo before\r\necho \xff\r\n",
+    )
+    .unwrap();
+    for args in [&["setup.sh"][..], &["-c", "source ./setup.sh; echo after"]] {
+        let out = nosh(home.path())
+            .current_dir(home.path())
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "{out:?}");
+        assert!(out.stdout.is_empty(), "{out:?}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains("setup.sh"),
+            "{out:?}"
+        );
+    }
+}
+
+#[test]
+fn script_crlf_can_cross_a_buffer_boundary_without_losing_literal_cr() {
+    let home = tempfile::tempdir().unwrap();
+    let script = format!(
+        "{}true\r\nprintf '%s' 'a\rb'\r\nexit 7\r\n",
+        " ".repeat(8187)
+    );
+    fs::write(home.path().join("boundary.sh"), script).unwrap();
+    let out = nosh(home.path())
+        .current_dir(home.path())
+        .arg("boundary.sh")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(7), "{out:?}");
+    assert_eq!(out.stdout, b"a\rb");
+    assert!(out.stderr.is_empty(), "{out:?}");
+}
+
+#[test]
 fn stdin_commands_and_read_builtin_share_one_unbuffered_input() {
     let home = tempfile::tempdir().unwrap();
     let mut child = nosh(home.path())

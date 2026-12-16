@@ -40,9 +40,9 @@ struct Cli {
     #[command(subcommand)]
     cmd: Option<Cmd>,
 
-    /// Run a command string (bash `-c`); no model, no extra output.
-    #[arg(short = 'c', value_name = "COMMAND")]
-    command: Option<String>,
+    /// Run a command string without AI. Remaining arguments set $0, $1, ...
+    #[arg(short = 'c', value_name = "COMMAND", num_args = 1.., allow_hyphen_values = true)]
+    command: Vec<String>,
 
     /// One-shot agent task; stdin (if piped) is attached as context.
     #[arg(short = 'a', long = "agent")]
@@ -96,7 +96,7 @@ impl Cli {
             .try_get_matches_from(&arguments)?;
         let cli = Self::from_arg_matches(&matches)?;
         if cli.cmd.is_some()
-            || cli.command.is_some()
+            || !cli.command.is_empty()
             || cli.agent
             || cli.suggest
             || cli.login
@@ -206,7 +206,7 @@ fn main() {
     let interactive = cli.cmd.is_none()
         && !cli.agent
         && !cli.suggest
-        && cli.command.is_none()
+        && cli.command.is_empty()
         && cli.rest.is_empty()
         && (cli.interactive || std::io::stdin().is_terminal());
     let interactive_config = interactive.then(config::Config::load);
@@ -399,8 +399,8 @@ fn run_shell(
     control: Option<nosh_shell::pty::Control>,
 ) -> i32 {
     let args = shell_cmd::ShellArgs {
-        command: cli.command.as_deref(),
-        rest: &cli.rest,
+        command: cli.command.first().map(String::as_str),
+        rest: cli.command.get(1..).unwrap_or(&cli.rest),
         login: cli.login || argv0_login,
         interactive: cli.interactive,
         norc: cli.global.norc || cli.global.safe,

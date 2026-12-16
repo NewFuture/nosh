@@ -198,20 +198,86 @@ fn inference_thread_settings_stay_out_of_the_shell() {
 }
 
 #[test]
+fn dash_c_treats_options_after_the_command_as_arguments() {
+    for name in ["--version", "--help", "-s", "-x", "--"] {
+        let out = nosh()
+            .args(["--safe", "-c", r#"echo "$0:$1"; exit 37"#, name, "--help"])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(37), "{name}: {out:?}");
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            format!("{name}:--help\n")
+        );
+        assert!(out.stderr.is_empty());
+    }
+}
+
+#[test]
+fn script_errors_identify_the_failed_directory() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("build.sh"),
+        "echo start\ncd 'missing dir'\n",
+    )
+    .unwrap();
+    let out = nosh()
+        .current_dir(dir.path())
+        .arg("build.sh")
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(err.contains("missing dir"), "{err}");
+    assert!(err.contains("build.sh:2"), "{err}");
+}
+
+#[test]
+fn script_function_errors_identify_the_definition_not_the_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("helpers.sh"),
+        "# helpers\nbuild() {\n  cd 'missing dir'\n}\n",
+    )
+    .unwrap();
+    let out = nosh()
+        .current_dir(dir.path())
+        .args(["--safe", "-c", "source ./helpers.sh; build"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("helpers.sh:3:") && err.contains("missing dir"),
+        "{err}"
+    );
+}
+
+#[test]
 fn commands_from_stdin() {
     let mut child = nosh()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
+    let input = concat!(
+        "read x\nhello\necho \"got:$x\"\n",
+        "for i in 1 2; do\necho $i\ndone\n",
+        "echo a \\\nb\n",
+        "echo end\\\\\n",
+        "read y # comment \\\nvalue\necho \"$y\"\n",
+    );
     child
         .stdin
         .take()
         .unwrap()
-        .write_all(b"read x\nhello\necho \"got:$x\"\nfor i in 1 2; do\necho $i\ndone\n")
+        .write_all(input.as_bytes())
         .unwrap();
     let out = child.wait_with_output().unwrap();
-    assert_eq!(String::from_utf8_lossy(&out.stdout), "got:hello\n1\n2\n");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "got:hello\n1\n2\na b\nend\\\nvalue\n"
+    );
 }
 
 #[test]
@@ -312,12 +378,24 @@ fn agent_modes_without_a_model_exit_2() {
     let home = empty_home("a");
     let out = nosh()
         .env("NOSH_HOME", &home)
-        .args(["--offline", "-s", "list files"])
+        .args([
+            "--offline",
+            "--no-download",
+            "--model",
+            "minicpm5-2b:q8_0",
+            "-s",
+            "list files",
+        ])
         .stdin(Stdio::null())
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(2));
     assert!(out.stdout.is_empty(), "stdout carries only a command");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("tokenizer.json") && err.contains("nosh model import <gguf>"),
+        "{err}"
+    );
     let out = nosh()
         .env("NOSH_HOME", &home)
         .args(["--no-download", "-a", "what time is it"])
@@ -338,6 +416,11 @@ fn agent_modes_without_a_model_exit_2() {
 #[test]
 fn agent_and_suggest_report_stdin_read_errors_before_loading_a_model() {
     let home = empty_home("stdin-error");
+    // Rust treats EBADF on Unix stdin as EOF; reading a directory yields EISDIR.
+    #[cfg(unix)]
+    let unreadable_stdin = || Stdio::from(std::fs::File::open(&home).unwrap());
+    #[cfg(windows)]
+    let unreadable_stdin = || Stdio::from(std::fs::File::create(home.join("stdin")).unwrap());
     for args in [
         &["--offline", "-a", "summarize the input"][..],
         &["--offline", "-s"][..],
@@ -345,7 +428,7 @@ fn agent_and_suggest_report_stdin_read_errors_before_loading_a_model() {
         let output = nosh()
             .env("NOSH_HOME", &home)
             .args(args)
-            .stdin(Stdio::from(std::fs::File::open(&home).unwrap()))
+            .stdin(unreadable_stdin())
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(2));
@@ -358,14 +441,20 @@ fn agent_and_suggest_report_stdin_read_errors_before_loading_a_model() {
     }
     let output = nosh()
         .env("NOSH_HOME", &home)
-        .args(["--offline", "-s", "list files"])
-        .stdin(Stdio::from(std::fs::File::open(&home).unwrap()))
+        .args([
+            "--offline",
+            "--model",
+            "minicpm5-2b:q8_0",
+            "-s",
+            "list files",
+        ])
+        .stdin(unreadable_stdin())
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2), "no model is installed");
     assert!(output.stdout.is_empty());
     let error = String::from_utf8_lossy(&output.stderr);
-    assert!(error.contains("model"), "{error}");
+    assert!(error.contains("nosh model import <gguf>"), "{error}");
     assert!(!error.contains("cannot read stdin"), "{error}");
     std::fs::remove_dir_all(home).unwrap();
 }
@@ -375,11 +464,11 @@ fn doctor_reports_missing_model() {
     let home = empty_home("doctor");
     let out = nosh()
         .env("NOSH_HOME", &home)
-        .args(["--offline", "doctor"])
+        .args(["--offline", "--model", "minicpm5-2b:q8_0", "doctor"])
         .output()
         .unwrap();
     assert_eq!(out.status.code(), Some(1));
     let err = String::from_utf8_lossy(&out.stderr);
-    assert!(err.contains("model"), "{err}");
+    assert!(err.contains("nosh model import <gguf>"), "{err}");
     let _ = std::fs::remove_dir_all(home);
 }
