@@ -233,6 +233,27 @@ fn script_errors_identify_the_failed_directory() {
 }
 
 #[test]
+fn script_function_errors_identify_the_definition_not_the_caller() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("helpers.sh"),
+        "# helpers\nbuild() {\n  cd 'missing dir'\n}\n",
+    )
+    .unwrap();
+    let out = nosh()
+        .current_dir(dir.path())
+        .args(["--safe", "-c", "source ./helpers.sh; build"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        err.contains("helpers.sh:3:") && err.contains("missing dir"),
+        "{err}"
+    );
+}
+
+#[test]
 fn commands_from_stdin() {
     let mut child = nosh()
         .stdin(Stdio::piped())

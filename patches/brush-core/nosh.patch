@@ -291,6 +291,25 @@ index ce891db08c6922308ca38ac3689dc2811d44b389..3e9c29c91741cb1e1a425eaf29eda05b
  
      for (i, item) in history.iter().skip(skip_count).enumerate() {
          let mut formatted_timestamp = String::new();
+diff --git a/brush-core/src/callstack.rs b/brush-core/src/callstack.rs
+index 33b9bf7c55a108dba2efe2577c8c6094bd88ae95..530ae9101be98845dd99b1e1cd15f87f1617cf61 100644
+--- a/brush-core/src/callstack.rs
++++ b/brush-core/src/callstack.rs
+@@ -175,6 +175,14 @@ pub struct Frame {
+ }
+ 
+ impl Frame {
++    pub(crate) const fn has_script_source(&self) -> bool {
++        match &self.frame_type {
++            FrameType::Script(_) => true,
++            FrameType::Function(call) => call.function.defined_in_script,
++            _ => false,
++        }
++    }
++
+     /// Returns the adjusted source info for this frame, combining the
+     /// frame's `source_info` and `current_line_offset`, if present.
+     pub fn adjusted_source_info(&self) -> crate::SourceInfo {
 diff --git a/brush-core/src/commands.rs b/brush-core/src/commands.rs
 index 077c4ac2c2a71670495192afa4892e682945bb82..44abb68e3a4b8f87d3c27710217791f28c333f0e 100644
 --- a/brush-core/src/commands.rs
@@ -863,7 +882,7 @@ index 4c0088a3cf4de53f5d0564f1a25dbcd7e0b9f957..a3437b2bec2e28d58f2a50e761c2c0a5
              _ => None,
          }
 diff --git a/brush-core/src/extensions.rs b/brush-core/src/extensions.rs
-index 487f89fc07e140e05b74746ed9d84221185674e0..a5559dd7e83e9959c53a4fc7a422eede638ea486 100644
+index 487f89fc07e140e05b74746ed9d84221185674e0..70cf75357731de35b97e22760c54fd106eaec9be 100644
 --- a/brush-core/src/extensions.rs
 +++ b/brush-core/src/extensions.rs
 @@ -36,7 +36,12 @@ pub trait ErrorFormatter: Clone + Default + Send + Sync + 'static {
@@ -872,14 +891,43 @@ index 487f89fc07e140e05b74746ed9d84221185674e0..a5559dd7e83e9959c53a4fc7a422eede
      ) -> String {
 -        let _ = shell;
 +        if let Some(frame) = shell.call_stack().current_frame()
-+            && frame.frame_type.is_script()
-+            && let Some(pos) = &frame.current
++            && frame.has_script_source()
++            && let Some(line) = frame.current_line()
 +        {
-+            return format!("{}:{}: {error:#}\n", frame.source_info.source, pos.line);
++            return format!("{}:{line}: {error:#}\n", frame.source_info.source);
 +        }
          std::format!("error: {error:#}\n")
      }
  }
+diff --git a/brush-core/src/functions.rs b/brush-core/src/functions.rs
+index 3815cc1a38e2eff96ac37e4bcb7e9a0dfe8130e2..b8f1b91d7b11728e4a8a437931dbd5b239134a6b 100644
+--- a/brush-core/src/functions.rs
++++ b/brush-core/src/functions.rs
+@@ -67,6 +67,8 @@ pub struct Registration {
+     definition: Arc<brush_parser::ast::FunctionDefinition>,
+     /// The source info for the function definition.
+     source_info: crate::SourceInfo,
++    #[cfg_attr(feature = "serde", serde(default))]
++    pub(crate) defined_in_script: bool,
+     /// Whether or not this function definition should be exported to children.
+     exported: bool,
+ }
+@@ -76,6 +78,7 @@ impl From<brush_parser::ast::FunctionDefinition> for Registration {
+         Self {
+             definition: Arc::new(definition),
+             source_info: crate::SourceInfo::default(),
++            defined_in_script: false,
+             exported: false,
+         }
+     }
+@@ -95,6 +98,7 @@ impl Registration {
+         Self {
+             definition: Arc::new(definition),
+             source_info: source_info.clone(),
++            defined_in_script: false,
+             exported: false,
+         }
+     }
 diff --git a/brush-core/src/history.rs b/brush-core/src/history.rs
 index f5a6215f60ec5f0782efdd974eebf42e11d4485c..6d43023a498c22e5a7cc83e0260595d9dd2361e0 100644
 --- a/brush-core/src/history.rs
@@ -1718,6 +1766,24 @@ index e2a7fd663dc18b5722f7b703cfbf628bfb54d93e..17eb0fd57c9d19c0d5bee4cf149d35cb
              }
          }
          None
+diff --git a/brush-core/src/shell/funcs.rs b/brush-core/src/shell/funcs.rs
+index 4fe637254db14df4c35bf383c1a6e6984bd32430..42809a5f7013f48b355ce2da4aedbd67058ce6cf 100644
+--- a/brush-core/src/shell/funcs.rs
++++ b/brush-core/src/shell/funcs.rs
+@@ -39,7 +39,12 @@ impl<SE: extensions::ShellExtensions> crate::Shell<SE> {
+         definition: brush_parser::ast::FunctionDefinition,
+         source_info: &crate::SourceInfo,
+     ) {
+-        let reg = functions::Registration::new(definition, source_info);
++        let mut reg = functions::Registration::new(definition, source_info);
++        reg.defined_in_script = !source_info.source.is_empty()
++            && self
++                .call_stack()
++                .current_frame()
++                .is_some_and(crate::callstack::Frame::has_script_source);
+         self.funcs.update(name.into(), reg);
+     }
+ 
 diff --git a/brush-core/src/shell/history.rs b/brush-core/src/shell/history.rs
 index 54be623bffac00010d9ea3b2b08306181dfc1743..4a0133bc63ec1c44e98c5b572fb2920b9dff1d58 100644
 --- a/brush-core/src/shell/history.rs
