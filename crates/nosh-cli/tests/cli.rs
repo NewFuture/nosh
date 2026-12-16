@@ -395,7 +395,11 @@ fn agent_modes_without_a_model_exit_2() {
 #[test]
 fn agent_and_suggest_report_stdin_read_errors_before_loading_a_model() {
     let home = empty_home("stdin-error");
-    let write_only = || Stdio::from(std::fs::File::create(home.join("stdin")).unwrap());
+    // Rust treats EBADF on Unix stdin as EOF; reading a directory yields EISDIR.
+    #[cfg(unix)]
+    let unreadable_stdin = || Stdio::from(std::fs::File::open(&home).unwrap());
+    #[cfg(windows)]
+    let unreadable_stdin = || Stdio::from(std::fs::File::create(home.join("stdin")).unwrap());
     for args in [
         &["--offline", "-a", "summarize the input"][..],
         &["--offline", "-s"][..],
@@ -403,7 +407,7 @@ fn agent_and_suggest_report_stdin_read_errors_before_loading_a_model() {
         let output = nosh()
             .env("NOSH_HOME", &home)
             .args(args)
-            .stdin(write_only())
+            .stdin(unreadable_stdin())
             .output()
             .unwrap();
         assert_eq!(output.status.code(), Some(2));
@@ -423,7 +427,7 @@ fn agent_and_suggest_report_stdin_read_errors_before_loading_a_model() {
             "-s",
             "list files",
         ])
-        .stdin(write_only())
+        .stdin(unreadable_stdin())
         .output()
         .unwrap();
     assert_eq!(output.status.code(), Some(2), "no model is installed");
