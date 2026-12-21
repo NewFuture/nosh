@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 
 use alacritty_terminal::event::{EventListener, WindowSize};
 use alacritty_terminal::event_loop::{EventLoop, EventLoopSender, Msg, State};
-use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::grid::{Dimensions, Scroll};
 use alacritty_terminal::index::{Column, Point, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
 use alacritty_terminal::sync::FairMutex;
@@ -170,6 +170,10 @@ impl TerminalBackend {
             .map_err(io::Error::other)
     }
 
+    pub fn select(&self, col: usize, row: usize, start: bool) {
+        select_cell(&mut self.term.lock(), col, row, start);
+    }
+
     pub fn resize(
         &mut self,
         cols: u16,
@@ -311,24 +315,21 @@ impl TerminalBackend {
         if let Some(pos) = response.interact_pointer_pos() {
             let x = ((pos.x - rect.min.x) / cell.x).floor().max(0.0) as usize;
             let y = ((pos.y - rect.min.y) / cell.y).floor().max(0.0) as usize;
-            let mut term = self.term.lock();
-            let point = viewport_to_point(
-                term.grid().display_offset(),
-                Point::new(
-                    y.min(self.size.num_lines as usize - 1),
-                    Column(x.min(self.size.num_cols as usize - 1)),
-                ),
-            );
             if !mouse_mode || shift {
                 if response.drag_started() || response.clicked() {
-                    term.selection = Some(Selection::new(SelectionType::Simple, point, Side::Left));
+                    let origin = ui
+                        .input(|input| input.pointer.press_origin())
+                        .unwrap_or(pos);
+                    self.select(
+                        ((origin.x - rect.min.x) / cell.x) as usize,
+                        ((origin.y - rect.min.y) / cell.y) as usize,
+                        true,
+                    );
                 }
-                if response.dragged()
-                    && let Some(selection) = &mut term.selection
-                {
-                    selection.update(point, Side::Right);
+                if response.dragged() {
+                    self.select(x, y, false);
                 }
-            } else if focused && term.mode().contains(TermMode::SGR_MOUSE) {
+            } else if focused && self.term.lock().mode().contains(TermMode::SGR_MOUSE) {
                 let press =
                     ui.input(|input| input.pointer.button_pressed(egui::PointerButton::Primary));
                 let release =
@@ -424,6 +425,22 @@ impl TerminalBackend {
             .display_iter()
             .map(|cell| cell.c)
             .collect()
+    }
+}
+
+fn select_cell<T>(term: &mut Term<T>, col: usize, row: usize, start: bool) {
+    let point = viewport_to_point(
+        term.grid().display_offset(),
+        Point::new(
+            row.min(term.screen_lines() - 1),
+            Column(col.min(term.columns() - 1)),
+        ),
+    );
+    if start {
+        term.selection = Some(Selection::new(SelectionType::Simple, point, Side::Left));
+    } else if let Some(selection) = &mut term.selection {
+        selection.update(point, Side::Right);
+        selection.include_all();
     }
 }
 
@@ -626,6 +643,26 @@ mod tests {
     use super::*;
     use std::sync::mpsc::{self, Receiver};
     use std::time::{Duration, Instant};
+
+    #[test]
+    fn dragging_in_either_direction_includes_both_endpoints() {
+        use alacritty_terminal::event::VoidListener;
+        use alacritty_terminal::vte::ansi::{Processor, StdSyncHandler};
+
+        let mut term = Term::new(term::Config::default(), &TermSize::new(10, 3), VoidListener);
+        Processor::<StdSyncHandler>::new().advance(&mut term, b"ABCDE\r\nFGHIJ");
+        for (start, end) in [(0, 4), (4, 0)] {
+            select_cell(&mut term, start, 0, true);
+            assert!(term.selection_to_string().is_none());
+            select_cell(&mut term, end, 0, false);
+            assert_eq!(term.selection_to_string().as_deref(), Some("ABCDE"));
+        }
+        select_cell(&mut term, 1, 1, true);
+        select_cell(&mut term, 3, 0, false);
+        assert_eq!(term.selection_to_string().as_deref(), Some("DE\nFG"));
+        select_cell(&mut term, 2, 1, false);
+        assert_eq!(term.selection_to_string().as_deref(), Some("GH"));
+    }
 
     fn wait_for(terminal: &TerminalBackend, _events: &Receiver<(u64, PtyEvent)>, needle: &str) {
         // Do not pump UI events: terminal queries must also work in background tabs.

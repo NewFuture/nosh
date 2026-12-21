@@ -126,6 +126,13 @@ impl ShellAi {
         self
     }
 
+    /// Reuse a host's startup check instead of retrying it after the first ordinary command.
+    pub fn with_missing_model(self, reason: String) -> Self {
+        *self.availability.lock().unwrap_or_else(|e| e.into_inner()) =
+            ModelAvailability::NotReady(reason);
+        self
+    }
+
     pub fn mode(&self) -> ApprovalMode {
         self.cfg.mode
     }
@@ -636,6 +643,27 @@ mod tests {
         assert!(ai.cfg.thinking);
         assert!(ai.foreground.as_ref().unwrap().agent.is_none());
         assert_eq!(ai.availability(), ModelAvailability::NotLoaded);
+    }
+
+    #[test]
+    fn missing_at_startup_skips_automatic_requests_but_retries_on_demand() {
+        let mut ai = ShellAi::new(
+            Box::new(|mode| {
+                assert_eq!(mode, LoadMode::Foreground);
+                Err(EngineLoadError::NotReady("still missing".into()))
+            }),
+            AgentConfig::default(),
+            Box::new(crate::NoTerminal),
+        )
+        .with_missing_model("not installed".into());
+        let mut shell = EmbeddedShell::new(Default::default()).unwrap();
+        assert!(!ai.automatic_requests_available());
+        assert_eq!(
+            ai.suggest(&mut shell, "describe task"),
+            SuggestionOutcome::NotReady("still missing".into())
+        );
+        ai.retry_assistance().unwrap();
+        assert!(ai.automatic_requests_available());
     }
 
     #[test]

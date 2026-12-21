@@ -16,6 +16,9 @@ pub fn backend(executable: &Path, folder: &Path) -> Result<BackendSettings, Stri
     {
         let mut settings = connections::local_backend(executable, folder);
         settings
+            .env
+            .insert("NOSH_EMBEDDED_PROGRAM".into(), settings.shell.clone());
+        settings
             .args
             .insert(0, nosh_cli::EMBEDDED_SHELL_FLAG.into());
         Ok(settings)
@@ -40,7 +43,6 @@ mod tests {
                 .values()
                 .any(|value| value.contains(nosh_cli::EMBEDDED_SHELL_FLAG))
         );
-        #[cfg(windows)]
         assert_eq!(
             builtin_command.env["NOSH_EMBEDDED_PROGRAM"],
             builtin.to_string_lossy()

@@ -22,9 +22,7 @@ pub fn run(shell: Shell, options: &GlobalOpts) -> i32 {
             return 2;
         }
     };
-    let embedded =
-        std::env::args_os().nth(1).as_deref() == Some(OsStr::new(crate::EMBEDDED_SHELL_FLAG));
-    let command = match command(executable.as_os_str(), options, embedded) {
+    let command = match command(executable.as_os_str(), options, crate::embedded::is_shell()) {
         Ok(command) => command,
         Err(error) => {
             eprintln!("nosh init: cannot resolve model path: {error}");

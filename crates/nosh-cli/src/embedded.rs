@@ -3,6 +3,20 @@ use std::ffi::OsString;
 pub const EMBEDDED_SHELL_FLAG: &str = "--__nosh_shell";
 const INPUT_WORKER_FLAG: &str = "--__nosh_input_worker";
 
+pub(crate) fn is_shell() -> bool {
+    std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new(EMBEDDED_SHELL_FLAG))
+}
+
+pub(crate) fn shell_command() -> Option<&'static str> {
+    static COMMAND: std::sync::LazyLock<String> =
+        std::sync::LazyLock::new(|| format!(r#""$NOSH_EMBEDDED_PROGRAM" {EMBEDDED_SHELL_FLAG}"#));
+    if is_shell() && std::env::var_os("NOSH_EMBEDDED_PROGRAM").is_some_and(|s| !s.is_empty()) {
+        Some(COMMAND.as_str())
+    } else {
+        None
+    }
+}
+
 fn shell_arguments(mut arguments: Vec<OsString>) -> Option<Vec<OsString>> {
     match arguments.get(1).map(|value| value.as_os_str()) {
         Some(flag) if flag == EMBEDDED_SHELL_FLAG => {
@@ -22,9 +36,7 @@ pub fn dispatch_embedded() {
         return;
     };
     #[cfg(windows)]
-    let _console = if std::env::args_os().nth(1).as_deref()
-        == Some(std::ffi::OsStr::new(EMBEDDED_SHELL_FLAG))
-    {
+    let _console = if is_shell() {
         match console_stdio() {
             Ok(handles) => handles,
             Err(error) => {

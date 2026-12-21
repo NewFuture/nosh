@@ -4,6 +4,7 @@ use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 
 use crate::terminal::BackendSettings;
+use nosh_platform::tr;
 use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -20,20 +21,32 @@ pub struct Connection {
 impl Connection {
     pub fn validate(&self) -> Result<(), String> {
         if self.name.trim().is_empty() || self.name.len() > 80 {
-            return Err("Connection name must contain 1-80 bytes.".into());
+            return Err(tr!(
+                "连接名称应为 1 到 80 个字节。",
+                "Connection name must contain 1-80 bytes."
+            )
+            .into());
         }
-        validate_atom(&self.host, "Host or SSH config alias", b".-_:[]%")?;
+        validate_atom(
+            &self.host,
+            tr!("主机或 SSH 配置别名", "Host or SSH config alias"),
+            b".-_:[]%",
+        )?;
         if !self.user.is_empty() {
-            validate_atom(&self.user, "Username", b".-_")?;
+            validate_atom(&self.user, tr!("用户名", "Username"), b".-_")?;
         }
         if self.port == Some(0) {
-            return Err("Port must be between 1 and 65535.".into());
+            return Err(tr!(
+                "端口范围为 1 到 65535。",
+                "Port must be between 1 and 65535."
+            )
+            .into());
         }
         if !self.jump.is_empty() {
-            validate_atom(&self.jump, "Jump host", b".-_:[]%@,")?;
+            validate_atom(&self.jump, tr!("跳板机", "Jump host"), b".-_:[]%@,")?;
         }
         if self.identity.chars().any(char::is_control) || self.identity.len() > 4096 {
-            return Err("Invalid identity file path.".into());
+            return Err(tr!("身份文件路径无效。", "Invalid identity file path.").into());
         }
         Ok(())
     }
@@ -96,7 +109,10 @@ fn validate_atom(value: &str, name: &str, punctuation: &[u8]) -> Result<(), Stri
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || punctuation.contains(&b))
     {
-        return Err(format!("{name} contains invalid characters."));
+        return Err(tr!(
+            format!("{name}包含无效字符。"),
+            format!("{name} contains invalid characters.")
+        ));
     }
     Ok(())
 }
@@ -133,20 +149,32 @@ impl Settings {
             .read_to_end(&mut bytes)
             .map_err(|error| error.to_string())?;
         if bytes.len() > 1_048_576 {
-            return Err("Desktop settings exceed 1 MiB.".into());
+            return Err(tr!("桌面设置文件超过 1 MiB。", "Desktop settings exceed 1 MiB.").into());
         }
-        let settings: Self = serde_json::from_slice(&bytes)
-            .map_err(|error| format!("Invalid settings {}: {error}", path.display()))?;
+        let settings: Self = serde_json::from_slice(&bytes).map_err(|error| {
+            tr!(
+                format!("设置文件 {} 无效：{error}", path.display()),
+                format!("Invalid settings {}: {error}", path.display())
+            )
+        })?;
         settings.validate()?;
         Ok(settings)
     }
 
     fn validate(&self) -> Result<(), String> {
         if self.version != 1 || !(10.0..=24.0).contains(&self.font_size) {
-            return Err("Unsupported desktop settings version or font size.".into());
+            return Err(tr!(
+                "不支持此桌面设置版本或字号。",
+                "Unsupported desktop settings version or font size."
+            )
+            .into());
         }
         if self.connections.len() > 100 {
-            return Err("At most 100 saved connections are supported.".into());
+            return Err(tr!(
+                "最多可保存 100 个连接。",
+                "At most 100 saved connections are supported."
+            )
+            .into());
         }
         for connection in &self.connections {
             connection.validate()?;
@@ -206,8 +234,10 @@ pub fn local_backend(nosh: &Path, folder: &Path) -> BackendSettings {
 
 pub fn ssh_backend(connection: &Connection) -> Result<BackendSettings, String> {
     let args = connection.args()?;
-    let ssh = find_on_path(if cfg!(windows) { "ssh.exe" } else { "ssh" })
-        .ok_or("OpenSSH was not found. Install it and add its directory to PATH.")?;
+    let ssh = find_on_path(if cfg!(windows) { "ssh.exe" } else { "ssh" }).ok_or(tr!(
+        "找不到 OpenSSH。请安装并将其目录加入 PATH。",
+        "OpenSSH was not found. Install it and add its directory to PATH."
+    ))?;
     Ok(BackendSettings {
         shell: ssh.to_string_lossy().into_owned(),
         args,

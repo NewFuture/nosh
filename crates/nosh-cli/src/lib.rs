@@ -94,7 +94,11 @@ impl Cli {
         let arguments: Vec<_> = arguments.into_iter().map(Into::into).collect();
         // In shell/task modes, "init" and other subcommand names are input.
         // Global options alone must still allow `nosh --offline init bash`.
-        let matches = Self::command()
+        let mut command = Self::command();
+        if let Some(prefix) = embedded::shell_command() {
+            command = command.bin_name(prefix);
+        }
+        let matches = command
             .args_conflicts_with_subcommands(true)
             .try_get_matches_from(&arguments)?;
         let cli = Self::from_arg_matches(&matches)?;
@@ -556,7 +560,19 @@ fn run_shell(
         .path
         .clone()
         .unwrap_or_else(nosh_platform::paths::config_file);
-    let startup = engine::offer_first_model(&mut setup, &model_config_path);
+    let mut missing = false;
+    let startup = if embedded::is_shell()
+        && setup.no_download
+        && matches!(setup.backend, Ok(engine::EngineBackend::Local))
+    {
+        match engine::locate(&setup) {
+            Ok(model) => missing = model.is_none(),
+            Err(error) => eprintln!("nosh: {error}"),
+        }
+        None
+    } else {
+        engine::offer_first_model(&mut setup, &model_config_path)
+    };
     let mode = approval_mode(cli, &cfg);
     if mode == nosh_permissions::ApprovalMode::Yolo {
         eprintln!(
@@ -573,6 +589,11 @@ fn run_shell(
         nosh_core::TerminalApproval::detect_with_theme(themes.clone()),
     )
     .with_theme(themes);
+    if missing {
+        ai = ai.with_missing_model(
+            nosh_platform::tr!("未安装本地模型", "no local model installed").into(),
+        );
+    }
     if let Some(installation) = startup
         && let Err(error) = ai.preload(installation.display, installation.cancel)
     {

@@ -305,6 +305,55 @@ fn isolated_executable_dispatches_shell_worker_and_init_without_a_gui() {
     assert_eq!(output(command).0, 2);
 }
 
+#[cfg(windows)]
+#[test]
+fn standalone_prompt_keeps_the_directory_and_defers_missing_model_help() {
+    let bundle = Bundle::new();
+    let cwd = bundle
+        .cwd
+        .path()
+        .join("long-parent-".repeat(6))
+        .join("nosh")
+        .join("desktop");
+    std::fs::create_dir_all(&cwd).unwrap();
+    let mut settings = local_shell::backend(&bundle.executable, &cwd).unwrap();
+    let home = bundle.home.path().to_string_lossy().into_owned();
+    settings.env.extend([
+        ("NOSH_HOME".into(), home.clone()),
+        ("HOME".into(), home.clone()),
+        ("USERPROFILE".into(), home),
+        ("NOSH_LANG".into(), "en".into()),
+        ("NOSH_DISABLE_AI".into(), "0".into()),
+        ("NOSH_MODEL".into(), "minicpm5-2b:q8_0".into()),
+        ("NOSH_API_BASE".into(), String::new()),
+        ("PATH".into(), String::new()),
+    ]);
+    let (sender, _events) = mpsc::channel();
+    let mut terminal = TerminalBackend::with_wake(1, Arc::new(|| {}), sender, settings).unwrap();
+    terminal.resize(120, 44, 8, 18).unwrap();
+    wait_for(&terminal, r"...\nosh\desktop");
+    terminal.write(b"echo OK\r#status\r".to_vec()).unwrap();
+    wait_for(&terminal, "model: not ready: no local model installed");
+    let text = screen_text(&terminal);
+    assert!(
+        !text.contains("AI:") && !text.contains("model --help"),
+        "{text}"
+    );
+    terminal.write(b"# hello\r".to_vec()).unwrap();
+    wait_for(&terminal, "model --help");
+    let message = screen_text(&terminal);
+    let help = message
+        .split('`')
+        .find(|part| part.ends_with("model --help"))
+        .unwrap_or_else(|| panic!("{message}"));
+    terminal.write(format!("{help}\r").into_bytes()).unwrap();
+    wait_for(&terminal, "Import a local GGUF");
+    wait_for(
+        &terminal,
+        r#"Usage: "$NOSH_EMBEDDED_PROGRAM" --__nosh_shell model"#,
+    );
+}
+
 #[test]
 fn isolated_executable_runs_independent_real_ptys_completion_and_exit_codes() {
     let bundle = Bundle::new();
@@ -325,6 +374,16 @@ fn isolated_executable_runs_independent_real_ptys_completion_and_exit_codes() {
         .unwrap();
     wait_for(&first, "ONEFILE_A:111");
     wait_for(&second, "ONEFILE_B:222");
+    #[cfg(windows)]
+    {
+        std::fs::write(
+            bundle.cwd.path().join("windows.sh"),
+            "if true; then\r\n  echo WINDOWS_$VALUE\r\nfi\r\n",
+        )
+        .unwrap();
+        first.write(b"source ./windows.sh\r".to_vec()).unwrap();
+        wait_for(&first, "WINDOWS_111");
+    }
     first
         .write(b"printf 'ONEFILE_FILE:%s\\n' bundle-completion-fi".to_vec())
         .unwrap();

@@ -3,6 +3,7 @@ use alacritty_terminal::index::{Column, Direction, Line, Point};
 use alacritty_terminal::term::Term;
 use alacritty_terminal::term::search::{Match, RegexIter, RegexSearch};
 use alacritty_terminal::term::{TermMode, cell::Flags};
+use nosh_platform::tr;
 use std::sync::Arc;
 
 const MAX_QUERY_BYTES: usize = 256;
@@ -58,7 +59,11 @@ impl OutputSearch {
         self.reveal = true;
         self.regex = None;
         if query.len() > MAX_QUERY_BYTES {
-            self.error = "Find is limited to 256 UTF-8 bytes.".into();
+            self.error = tr!(
+                "查找内容不能超过 256 个 UTF-8 字节。",
+                "Find is limited to 256 UTF-8 bytes."
+            )
+            .into();
         } else if !query.is_empty() {
             let mut literal = String::from("(?-i:");
             for ch in query.chars() {
@@ -70,7 +75,12 @@ impl OutputSearch {
             literal.push(')');
             match RegexSearch::new(&literal) {
                 Ok(regex) => self.regex = Some(regex),
-                Err(error) => self.error = format!("Cannot search terminal: {error}"),
+                Err(error) => {
+                    self.error = tr!(
+                        format!("查找失败：{error}"),
+                        format!("Cannot search terminal: {error}")
+                    )
+                }
             }
         }
     }
@@ -213,12 +223,13 @@ impl OutputSearch {
         if !self.error.is_empty() {
             self.error.clone()
         } else if self.query.is_empty() {
-            "Literal / case-sensitive".into()
+            tr!("纯文本 / 区分大小写", "Literal / case-sensitive").into()
         } else if self.matches.is_empty() {
-            "No results".into()
+            tr!("无结果", "No results").into()
         } else if self.selected.is_none() {
             format!(
-                "No active match / {}{}",
+                "{} / {}{}",
+                tr!("未选中匹配项", "No active match"),
                 self.matches.len(),
                 if self.more_matches { "+" } else { "" }
             )
@@ -319,7 +330,7 @@ mod tests {
         assert_eq!(search.matches.len(), 1);
         search.set_query("AB");
         search.refresh(&mut term, 0);
-        assert_eq!(search.label(), "No results");
+        assert_eq!(search.label(), tr!("无结果", "No results"));
         let mut term = terminal(20, 2, "a.b axb [x]");
         search.set_query("a.b");
         search.refresh(&mut term, 0);
@@ -394,7 +405,7 @@ mod tests {
         let mut other = OutputSearch::default();
         other.set_query("absent");
         other.refresh(&mut term, 0);
-        assert_eq!(other.label(), "No results");
+        assert_eq!(other.label(), tr!("无结果", "No results"));
         assert_ne!(other.query, search.query);
     }
 
@@ -468,7 +479,10 @@ mod tests {
         assert!(search.matches[0].start().line.0 < 0);
         Processor::<StdSyncHandler>::new().advance(&mut term, b"\r\n5\r\n6\r\n7\r\nneedle tail");
         search.refresh(&mut term, 2);
-        assert_eq!(search.label(), "No active match / 1");
+        assert_eq!(
+            search.label(),
+            tr!("未选中匹配项 / 1", "No active match / 1")
+        );
         search.navigate(&mut term, 2, false);
         assert_eq!(search.label(), "1 / 1");
 

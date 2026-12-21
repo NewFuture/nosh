@@ -3,12 +3,10 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-use alacritty_terminal::grid::{Dimensions, Scroll};
-use alacritty_terminal::index::{Column, Point as TermPoint, Side};
-use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::{TermMode, viewport_to_point};
+use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::term::TermMode;
 use gpui::{
     Bounds, ClipboardItem, Context, ElementInputHandler, EntityInputHandler, FocusHandle,
     KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, Pixels, Point, ScrollHandle,
@@ -18,6 +16,7 @@ use gpui::{
 use nosh_desktop::connections::{self, Connection, Settings};
 use nosh_desktop::local_shell;
 use nosh_desktop::terminal::{BackendSettings, PtyEvent, TerminalBackend};
+use nosh_platform::tr;
 
 use crate::gpui_input::{
     Action, CloseTarget, ConnectionButton, EditorTarget, InputState, PasteReview, SessionChoice,
@@ -88,7 +87,7 @@ struct Session {
 impl Session {
     fn kind_label(&self) -> &'static str {
         match self.kind {
-            SessionKind::Local => "LOCAL",
+            SessionKind::Local => tr!("本地", "LOCAL"),
             SessionKind::Ssh(_) => "SSH",
         }
     }
@@ -102,19 +101,26 @@ impl Session {
 
     fn identity(&self) -> String {
         match &self.kind {
-            SessionKind::Local => "This computer".into(),
+            SessionKind::Local => tr!("这台电脑", "This computer").into(),
             SessionKind::Ssh(connection) => connection.target(),
         }
     }
 
     fn status_label(&self) -> String {
         match (&self.status, &self.kind) {
-            (ProcessState::Running, SessionKind::Local) => "Local process running".into(),
-            (ProcessState::Running, SessionKind::Ssh(_)) => {
-                "OpenSSH running / authentication unknown".into()
+            (ProcessState::Running, SessionKind::Local) => {
+                tr!("本地进程运行中", "Local process running").into()
             }
-            (ProcessState::Exited(code), _) => format!("Exited with code {code}"),
-            (ProcessState::Closed, _) => "PTY closed".into(),
+            (ProcessState::Running, SessionKind::Ssh(_)) => tr!(
+                "OpenSSH 运行中，认证状态未知",
+                "OpenSSH running / authentication unknown"
+            )
+            .into(),
+            (ProcessState::Exited(code), _) => tr!(
+                format!("已退出，退出码 {code}"),
+                format!("Exited with code {code}")
+            ),
+            (ProcessState::Closed, _) => tr!("终端已关闭", "PTY closed").into(),
         }
     }
 
@@ -141,8 +147,8 @@ pub struct Desktop {
     dirty: Arc<AtomicBool>,
     error: String,
     form_error: String,
-    invalid_field: Option<usize>,
-    notice: String,
+    validate_destination: bool,
+    notice: Option<(String, Instant)>,
     input: InputState,
     bounds: Bounds<Pixels>,
     cell: gpui::Size<Pixels>,
@@ -167,7 +173,13 @@ impl Desktop {
             .settings
             .or_else(|| dirs::config_dir().map(|p| p.join("nosh").join("desktop-gpui.json")));
         let loaded = settings_path.as_ref().map_or_else(
-            || Err("No system configuration directory. Saving is disabled.".into()),
+            || {
+                Err(tr!(
+                    "找不到系统配置目录，无法保存。",
+                    "No system configuration directory. Saving is disabled."
+                )
+                .into())
+            },
             |p| Settings::load(p),
         );
         let (settings, error, settings_path) = match loaded {
@@ -189,10 +201,18 @@ impl Desktop {
                 if path.is_dir() {
                     Ok(path)
                 } else {
-                    Err(std::io::Error::other("startup path is not a directory"))
+                    Err(std::io::Error::other(tr!(
+                        "启动路径不是目录",
+                        "startup path is not a directory"
+                    )))
                 }
             })
-            .map_err(|error| format!("Cannot open startup directory: {error}"));
+            .map_err(|error| {
+                tr!(
+                    format!("无法打开启动目录：{error}"),
+                    format!("Cannot open startup directory: {error}")
+                )
+            });
         let mut desktop = Self {
             focus: cx.focus_handle(),
             executable: std::env::current_exe().map_err(|error| error.to_string()),
@@ -207,8 +227,8 @@ impl Desktop {
             dirty: Arc::new(AtomicBool::new(true)),
             error,
             form_error: String::new(),
-            invalid_field: None,
-            notice: String::new(),
+            validate_destination: false,
+            notice: None,
             input: InputState::default(),
             bounds: Bounds::default(),
             cell: size(px(9.), px(20.)),
@@ -245,6 +265,14 @@ impl Desktop {
                             this.pump();
                             cx.notify();
                         }
+                        if this
+                            .notice
+                            .as_ref()
+                            .is_some_and(|(_, until)| Instant::now() >= *until)
+                        {
+                            this.notice = None;
+                            cx.notify();
+                        }
                     })
                     .is_err()
                 {
@@ -254,6 +282,10 @@ impl Desktop {
         })
         .detach();
         desktop
+    }
+
+    fn show_notice(&mut self, message: String) {
+        self.notice = Some((message, Instant::now() + Duration::from_secs(5)));
     }
 
     fn pump(&mut self) {
@@ -276,7 +308,13 @@ impl Desktop {
                 .any(|s| s.id == paste.target && s.status.is_running())
         }) {
             self.input.pasting = None;
-            self.notice = "Paste cancelled: its target session ended. Nothing was sent.".into();
+            self.show_notice(
+                tr!(
+                    "目标会话已结束，已取消粘贴，未发送内容。",
+                    "Paste cancelled: its target session ended. Nothing was sent."
+                )
+                .into(),
+            );
         }
     }
 
@@ -300,7 +338,7 @@ impl Desktop {
             settings,
         ) {
             Ok(backend) => {
-                self.notice.clear();
+                self.notice = None;
                 self.sessions.push(Session {
                     id: self.next_id,
                     title,
@@ -316,7 +354,10 @@ impl Desktop {
                 self.input.set_surface(Surface::Terminal);
                 self.selecting = false;
             }
-            Err(error) => self.report_error(format!("Cannot start terminal: {error}")),
+            Err(error) => self.report_error(tr!(
+                format!("无法启动终端：{error}"),
+                format!("Cannot start terminal: {error}")
+            )),
         }
         cx.notify();
     }
@@ -325,7 +366,7 @@ impl Desktop {
         match (&self.executable, &self.cwd) {
             (Ok(executable), Ok(cwd)) => match local_shell::backend(executable, cwd) {
                 Ok(backend) => self.open(
-                    format!("Local {}", self.next_id),
+                    format!("{} {}", tr!("本地", "Local"), self.next_id),
                     SessionKind::Local,
                     backend,
                     cx,
@@ -368,9 +409,10 @@ impl Desktop {
     }
 
     fn persist_settings(&mut self, settings: Settings) -> Result<(), String> {
-        let path = self.settings_path.as_ref().ok_or(
+        let path = self.settings_path.as_ref().ok_or(tr!(
+            "无法加载设置，已停用保存。仍可直接连接。",
             "Saving is disabled because settings could not be loaded. Connect without saving is still available.",
-        )?;
+        ))?;
         settings.save(path)?;
         self.settings = settings;
         Ok(())
@@ -387,60 +429,44 @@ impl Desktop {
         self.persist_settings(settings)
     }
 
-    fn form_connection(&mut self) -> Result<Connection, String> {
+    fn submit_connection(&mut self, connect: bool, save: bool, cx: &mut Context<Self>) {
+        if !self.input.connection_enabled() {
+            return;
+        }
         self.form_error.clear();
-        self.invalid_field = None;
-        let fields = &self.input.fields;
-        let port = if fields[3].text.is_empty() {
-            None
-        } else {
-            match fields[3].text.parse::<u16>() {
-                Ok(port) if port != 0 => Some(port),
-                _ => {
-                    self.invalid_field = Some(3);
-                    self.input.field = 3;
-                    self.input.form_button = None;
-                    return Err("Port must be between 1 and 65535.".into());
-                }
+        self.validate_destination = true;
+        let (host, port) = match self.input.destination() {
+            Ok(destination) => destination,
+            Err((field, _)) => {
+                self.input.field = field;
+                self.input.form_button = None;
+                cx.notify();
+                return;
             }
         };
-        let host = fields[1].text.trim().to_owned();
-        if host.is_empty() {
-            self.invalid_field = Some(1);
-            self.input.field = 1;
-            self.input.form_button = None;
-            return Err("Enter a host or an SSH config alias.".into());
-        }
+        let fields = &self.input.fields;
         let connection = Connection {
             name: if fields[0].text.trim().is_empty() {
-                host.clone()
+                host.to_owned()
             } else {
                 fields[0].text.trim().to_owned()
             },
-            host,
+            host: host.to_owned(),
             user: fields[2].text.clone(),
             port,
             identity: fields[4].text.clone(),
             jump: fields[5].text.clone(),
         };
-        connection.validate()?;
-        Ok(connection)
-    }
-
-    fn submit_connection(&mut self, connect: bool, save: bool, cx: &mut Context<Self>) {
-        if !self.input.connection_enabled() {
-            return;
-        }
-        match self.form_connection() {
-            Ok(connection) if connect => self.open_ssh(connection, save, cx),
-            Ok(connection) => match self.save_connection(&connection) {
-                Ok(()) => {
-                    self.notice = format!("Saved {}. No connection was started.", connection.name);
-                    self.input.set_surface(self.workspace_surface());
-                }
-                Err(error) => self.form_error = error,
-            },
-            Err(error) => self.form_error = error,
+        if connect {
+            self.open_ssh(connection, save, cx);
+        } else if let Err(error) = self.save_connection(&connection) {
+            self.form_error = error;
+        } else {
+            self.show_notice(tr!(
+                format!("已保存「{}」，未发起连接。", connection.name),
+                format!("Saved {}. No connection was started.", connection.name)
+            ));
+            self.input.set_surface(self.workspace_surface());
         }
         cx.notify();
     }
@@ -453,7 +479,7 @@ impl Desktop {
             return;
         }
         self.active = index;
-        self.notice.clear();
+        self.notice = None;
         self.reveal_active_tab = true;
         self.input.set_surface(Surface::Terminal);
         if self.sessions[index].search.open {
@@ -477,14 +503,14 @@ impl Desktop {
             return;
         }
         self.input.set_surface(surface);
-        self.notice.clear();
+        self.notice = None;
         self.selecting = false;
         if surface == Surface::Connection {
             self.editing_connection = None;
             self.input.fields = Default::default();
             self.input.field = 1;
             self.form_error.clear();
-            self.invalid_field = None;
+            self.validate_destination = false;
             self.input.advanced = false;
             self.input.editing = false;
             self.connection_revision += 1;
@@ -535,7 +561,7 @@ impl Desktop {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("Select SSH identity file".into()),
+            prompt: Some(tr!("选择 SSH 身份文件", "Select SSH identity file").into()),
         });
         cx.spawn(async move |view, cx| {
             let result = prompt.await;
@@ -557,8 +583,18 @@ impl Desktop {
                         }
                     }
                     Ok(Ok(None)) => {}
-                    Ok(Err(error)) => this.form_error = format!("Select identity file: {error}"),
-                    Err(error) => this.form_error = format!("File picker did not respond: {error}"),
+                    Ok(Err(error)) => {
+                        this.form_error = tr!(
+                            format!("选择身份文件失败：{error}"),
+                            format!("Select identity file: {error}")
+                        )
+                    }
+                    Err(error) => {
+                        this.form_error = tr!(
+                            format!("文件选择器未响应：{error}"),
+                            format!("File picker did not respond: {error}")
+                        )
+                    }
                 }
                 cx.notify();
             });
@@ -625,9 +661,10 @@ impl Desktop {
                     match self.persist_settings(settings) {
                         Ok(()) => {
                             self.action(Action::ReturnToTerminal, window, cx);
-                            self.notice = format!(
-                                "Removed {name} from the library. Open sessions were not changed."
-                            );
+                            self.show_notice(tr!(
+                                format!("已移除「{name}」，现有会话不受影响。"),
+                                format!("Removed {name}. Open sessions were not changed.")
+                            ));
                         }
                         Err(error) => self.report_error(error),
                     }
@@ -651,6 +688,7 @@ impl Desktop {
     }
 
     fn focus_find(&mut self) {
+        self.notice = None;
         let Some(session) = self.sessions.get_mut(self.active) else {
             return;
         };
@@ -681,7 +719,11 @@ impl Desktop {
             return;
         };
         if !session.status.is_running() {
-            session.error = "This session has ended. Nothing was pasted.".into();
+            session.error = tr!(
+                "会话已结束，未粘贴内容。",
+                "This session has ended. Nothing was pasted."
+            )
+            .into();
             return;
         }
         match PasteReview::new(session.id, text) {
@@ -703,9 +745,13 @@ impl Desktop {
             return;
         };
         if !review.allows_target(session.id, session.status.is_running()) {
-            self.notice =
-                "Paste cancelled: its target is no longer active and running. Nothing was sent."
-                    .into();
+            self.show_notice(
+                tr!(
+                    "目标会话已切换或结束，已取消粘贴，未发送内容。",
+                    "Paste cancelled: its target is no longer active and running. Nothing was sent."
+                )
+                .into(),
+            );
             return;
         }
         let mode = *session.backend.model().lock().mode();
@@ -731,11 +777,19 @@ impl Desktop {
         if !self.input.terminal_enabled() {
             return;
         }
+        self.notice = None;
         if let Some(session) = self.sessions.get_mut(self.active) {
             if !matches!(session.status, ProcessState::Running) {
-                session.error = "This session has ended. Open a new session to continue.".into();
+                session.error = tr!(
+                    "会话已结束，请新建会话。",
+                    "This session has ended. Open a new session to continue."
+                )
+                .into();
             } else if let Err(error) = session.backend.write(bytes) {
-                session.error = format!("Terminal input: {error}");
+                session.error = tr!(
+                    format!("终端输入失败：{error}"),
+                    format!("Terminal input: {error}")
+                );
             } else {
                 session.error.clear();
                 session
@@ -921,21 +975,9 @@ impl Desktop {
             return;
         }
         if let Some(session) = self.sessions.get(self.active) {
-            let mut term = session.backend.model().lock();
             let col = ((pos.x - self.bounds.left()) / self.cell.width).max(0.) as usize;
             let row = ((pos.y - self.bounds.top()) / self.cell.height).max(0.) as usize;
-            let point = viewport_to_point(
-                term.grid().display_offset(),
-                TermPoint::new(
-                    row.min(term.screen_lines() - 1),
-                    Column(col.min(term.columns() - 1)),
-                ),
-            );
-            if start {
-                term.selection = Some(Selection::new(SelectionType::Simple, point, Side::Left));
-            } else if let Some(selection) = &mut term.selection {
-                selection.update(point, Side::Right);
-            }
+            session.backend.select(col, row, start);
         }
     }
 
@@ -955,7 +997,10 @@ impl Desktop {
                 f32::from(self.cell.height) as u16,
             )
         {
-            session.error = format!("Resize terminal: {error}");
+            session.error = tr!(
+                format!("调整终端大小失败：{error}"),
+                format!("Resize terminal: {error}")
+            );
             cx.notify();
         }
     }
@@ -1235,8 +1280,16 @@ impl Desktop {
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                     .children(
                         [
-                            (SessionChoice::Local, "Local terminal", "Ctrl+Shift+T"),
-                            (SessionChoice::Ssh, "SSH connection...", "Ctrl+Shift+N"),
+                            (
+                                SessionChoice::Local,
+                                tr!("本地终端", "Local terminal"),
+                                "Ctrl+Shift+T",
+                            ),
+                            (
+                                SessionChoice::Ssh,
+                                tr!("SSH 连接…", "SSH connection..."),
+                                "Ctrl+Shift+N",
+                            ),
                         ]
                         .into_iter()
                         .enumerate()
@@ -1292,7 +1345,7 @@ impl Desktop {
                     .py_2()
                     .text_size(px(12.))
                     .text_color(rgb(MUTED))
-                    .child("Save an SSH target to reconnect here in one click. Use Edit to change its settings."),
+                    .child(tr!("保存 SSH 连接后，点击名称即可连接，点击「编辑」可修改设置。", "Save an SSH target to reconnect here in one click. Use Edit to change its settings.")),
             );
         }
         for (index, connection) in self.settings.connections.iter().enumerate() {
@@ -1328,7 +1381,7 @@ impl Desktop {
                             ),
                     )
                     .child(
-                        Self::toolbar_button("Edit", ("edit-saved", index))
+                        Self::toolbar_button(tr!("编辑", "Edit"), ("edit-saved", index))
                             .px_1()
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 cx.stop_propagation();
@@ -1357,7 +1410,7 @@ impl Desktop {
                     .justify_between()
                     .text_size(px(13.))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child("Connections")
+                    .child(tr!("连接", "Connections"))
                     .child(Self::tag(
                         format!("{}", self.settings.connections.len()),
                         MUTED,
@@ -1365,15 +1418,37 @@ impl Desktop {
             )
             .child(
                 div().px_3().py_2().child(
-                    Self::button("+ Add SSH target", "add-saved", false)
-                        .w_full()
-                        .text_color(rgb(BLUE))
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            this.show_surface(Surface::Connection, window, cx);
-                        })),
+                    Self::button(
+                        tr!("+ 添加 SSH 连接", "+ Add SSH target"),
+                        "add-saved",
+                        false,
+                    )
+                    .w_full()
+                    .text_color(rgb(BLUE))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.show_surface(Surface::Connection, window, cx);
+                    })),
                 ),
             )
             .child(saved)
+    }
+
+    fn notice_bar(&self, message: &str, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap_2()
+            .text_color(rgb(INK))
+            .child(div().min_w_0().truncate().child(message.to_owned()))
+            .child(
+                Self::toolbar_button(tr!("关闭", "Dismiss"), "dismiss-notice")
+                    .flex_shrink_0()
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.notice = None;
+                        cx.notify();
+                    })),
+            )
     }
 
     fn stage(&self, cx: &mut Context<Self>) -> gpui::Div {
@@ -1390,16 +1465,27 @@ impl Desktop {
                 .gap_3()
                 .bg(rgb(0x1c1e26))
                 .text_color(rgb(0xc9ccd4))
-                .child(div().text_size(px(18.)).child("No open sessions"))
-                .child(div().text_color(rgb(MUTED)).child(
-                    "Ctrl+Shift+T  New local terminal    /    Ctrl+Shift+N  Connect via SSH",
-                ))
                 .child(
-                    Self::button("New local terminal", "empty-local", true).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            this.action(Action::NewLocal, window, cx);
-                        },
-                    )),
+                    div()
+                        .text_size(px(18.))
+                        .child(tr!("暂无会话", "No open sessions")),
+                )
+                .when_some(self.notice.as_ref(), |board, (message, _)| {
+                    board.child(self.notice_bar(message, cx))
+                })
+                .child(div().text_color(rgb(MUTED)).child(tr!(
+                    "Ctrl+Shift+T  新建本地终端    /    Ctrl+Shift+N  SSH 连接",
+                    "Ctrl+Shift+T  New local terminal    /    Ctrl+Shift+N  Connect via SSH"
+                )))
+                .child(
+                    Self::button(
+                        tr!("新建本地终端", "New local terminal"),
+                        "empty-local",
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.action(Action::NewLocal, window, cx);
+                    })),
                 );
         };
         let identity = session.identity();
@@ -1470,7 +1556,10 @@ impl Desktop {
                                     Ok(true) => window.request_animation_frame(),
                                     Ok(false) => {}
                                     Err(error) => {
-                                        session.error = format!("Draw terminal: {error:#}");
+                                        session.error = tr!(
+                                            format!("绘制终端失败：{error:#}"),
+                                            format!("Draw terminal: {error:#}")
+                                        );
                                         cx.notify();
                                     }
                                 }
@@ -1520,21 +1609,24 @@ impl Desktop {
                             ),
                     )
                     .child(
-                        Self::toolbar_button("Find output", "terminal-find").on_click(cx.listener(
-                            |this, _, window, cx| this.action(Action::OpenFind, window, cx),
-                        )),
+                        Self::toolbar_button(tr!("查找输出", "Find output"), "terminal-find")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.action(Action::OpenFind, window, cx)
+                            })),
                     )
-                    .child(Self::toolbar_button("Copy", "terminal-copy").when(
-                        self.input.background_enabled(),
-                        |button| {
-                            button.on_click(cx.listener(|this, _, window, cx| {
-                                this.show_surface(Surface::Terminal, window, cx);
-                                this.action(Action::CopyTerminal, window, cx);
-                            }))
-                        },
-                    ))
                     .child(
-                        Self::toolbar_button("Paste", "terminal-paste")
+                        Self::toolbar_button(tr!("复制", "Copy"), "terminal-copy").when(
+                            self.input.background_enabled(),
+                            |button| {
+                                button.on_click(cx.listener(|this, _, window, cx| {
+                                    this.show_surface(Surface::Terminal, window, cx);
+                                    this.action(Action::CopyTerminal, window, cx);
+                                }))
+                            },
+                        ),
+                    )
+                    .child(
+                        Self::toolbar_button(tr!("粘贴", "Paste"), "terminal-paste")
                             .when(session.status.is_running(), |button| {
                                 button.on_click(cx.listener(|this, _, window, cx| {
                                     this.show_surface(Surface::Terminal, window, cx);
@@ -1563,12 +1655,16 @@ impl Desktop {
                             MUTED
                         }))
                         .text_size(px(12.))
-                        .child(format!("{status}. Output preserved."))
-                        .child(Self::toolbar_button("New local", "exited-new").on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.action(Action::NewLocal, window, cx);
-                            }),
-                        )),
+                        .child(tr!(
+                            format!("{status}。已保留输出。"),
+                            format!("{status}. Output preserved.")
+                        ))
+                        .child(
+                            Self::toolbar_button(tr!("新建本地终端", "New local"), "exited-new")
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.action(Action::NewLocal, window, cx);
+                                })),
+                        ),
                 )
             })
             .when(!session.error.is_empty(), |stage| {
@@ -1587,14 +1683,13 @@ impl Desktop {
                                 .child(format!("{}: {}", session.title, session.error)),
                         )
                         .child(
-                            Self::toolbar_button("Dismiss", "dismiss-session-error").on_click(
-                                cx.listener(|this, _, _, cx| {
+                            Self::toolbar_button(tr!("关闭", "Dismiss"), "dismiss-session-error")
+                                .on_click(cx.listener(|this, _, _, cx| {
                                     if let Some(session) = this.sessions.get_mut(this.active) {
                                         session.error.clear();
                                     }
                                     cx.notify();
-                                }),
-                            ),
+                                })),
                         ),
                 )
             })
@@ -1613,10 +1708,13 @@ impl Desktop {
                     .text_size(px(11.))
                     .text_color(rgb(MUTED))
                     .child(div().size(px(6.)).rounded_full().bg(rgb(status_color)))
-                    .child(status)
-                    .child(div().flex_1())
+                    .when(self.notice.is_none(), |bar| bar.child(status))
+                    .when_some(self.notice.as_ref(), |bar, (message, _)| {
+                        bar.child(self.notice_bar(message, cx))
+                    })
+                    .child(div().flex_1().min_w_0())
                     .when(!self.input.terminal_enabled(), |bar| {
-                        bar.child("Input paused")
+                        bar.child(tr!("已暂停输入", "Input paused"))
                     })
                     .child(
                         Self::toolbar_button("-", "zoom-out")
@@ -1740,8 +1838,14 @@ impl Desktop {
         let paint_view = view.clone();
         let input_view = view.clone();
         let focused = self.input.active_editor() == Some(target);
-        let invalid =
-            matches!(target, EditorTarget::Connection(field) if self.invalid_field == Some(field));
+        let error = if self.validate_destination && target != EditorTarget::Find {
+            self.input
+                .destination()
+                .err()
+                .filter(|(field, _)| *field == index)
+        } else {
+            None
+        };
         div()
             .w_full()
             .min_w_0()
@@ -1764,7 +1868,7 @@ impl Desktop {
                     .px_2()
                     .rounded(px(6.))
                     .border_1()
-                    .border_color(rgb(if invalid {
+                    .border_color(rgb(if error.is_some() {
                         RED
                     } else if focused {
                         GREEN
@@ -1917,13 +2021,8 @@ impl Desktop {
                         .size_full(),
                     ),
             )
-            .when(invalid && !self.form_error.is_empty(), |field| {
-                field.child(
-                    div()
-                        .text_size(px(12.))
-                        .text_color(rgb(RED))
-                        .child(self.form_error.clone()),
-                )
+            .when_some(error, |field, (_, message)| {
+                field.child(div().text_size(px(12.)).text_color(rgb(RED)).child(message))
             })
     }
 
@@ -1977,13 +2076,23 @@ impl Desktop {
                     .child(div().flex_1().min_w_0().child(self.text_field(
                         EditorTarget::Find,
                         "",
-                        "Find output / screen + history",
+                        tr!("查找屏幕和历史输出", "Find output / screen + history"),
                         cx,
                     )))
                     .children(
                         [
-                            ("Prev", "find-prev", Action::MoveFind(true), 1),
-                            ("Next", "find-next", Action::MoveFind(false), 2),
+                            (
+                                tr!("上一项", "Prev"),
+                                "find-prev",
+                                Action::MoveFind(true),
+                                1,
+                            ),
+                            (
+                                tr!("下一项", "Next"),
+                                "find-next",
+                                Action::MoveFind(false),
+                                2,
+                            ),
                             ("Esc", "find-close", Action::CloseFind, 3),
                         ]
                         .into_iter()
@@ -2020,9 +2129,12 @@ impl Desktop {
                             .child(search.label()),
                     )
                     .child(if search.limited {
-                        format!("Recent {} rows / bounded", search.rows)
+                        tr!(
+                            format!("仅最近 {} 行", search.rows),
+                            format!("Recent {} rows / bounded", search.rows)
+                        )
                     } else {
-                        "Screen + history / literal".into()
+                        tr!("屏幕和历史输出 / 纯文本", "Screen + history / literal").into()
                     }),
             )
     }
@@ -2035,32 +2147,36 @@ impl Desktop {
             .expect("paste dialog requires a pending paste");
         let target = self.sessions.iter().find(|s| s.id == review.target);
         let identity = target.map_or_else(
-            || "Session no longer available".into(),
+            || tr!("会话已不可用", "Session no longer available").into(),
             |s| format!("{} / {} / {}", s.title, s.kind_label(), s.identity()),
         );
         Self::modal_overlay().p_4()
             .child(Self::dialog_panel().w_full().max_w(px(640.)).p_4().gap_3()
-                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child("Review terminal paste"))
+                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).child(tr!("确认粘贴到终端", "Review terminal paste")))
                 .child(div().h(px(22.)).flex_shrink_0().text_color(rgb(BLUE)).truncate().child(identity))
                 .child(div().flex_shrink_0().text_size(px(12.)).text_color(rgb(MUTED))
-                    .child(format!("{} lines / {} UTF-8 bytes / processed only on this computer", review.lines, review.text.len())))
+                    .child(tr!(
+                        format!("{} 行 / {} 个 UTF-8 字节 / 仅在本机处理预览", review.lines, review.text.len()),
+                        format!("{} lines / {} UTF-8 bytes / processed only on this computer", review.lines, review.text.len())
+                    )))
                 .child(div().id("paste-preview").h(px(140.)).flex_shrink_0().overflow_y_scroll()
                     .p_3().rounded(px(4.)).bg(rgb(INPUT)).font_family("Consolas")
                     .text_size(px(12.)).child(review.preview()))
                 .child(div().flex_shrink_0().text_size(px(12.)).text_color(rgb(MUTED))
-                    .child("Newlines may execute commands in the receiving program, even with bracketed paste. No extra Enter is added."))
+                    .child(tr!("即使启用了括号粘贴，换行也可能让目标程序执行命令。不会额外发送回车。", "Newlines may execute commands in the receiving program, even with bracketed paste. No extra Enter is added.")))
                 .child(div().flex_shrink_0().text_size(px(12.)).text_color(rgb(MUTED))
-                    .child("Enter: selected button / Escape: cancel"))
+                    .child(tr!("Enter 执行所选操作 / Esc 取消", "Enter: selected button / Escape: cancel")))
                 .child(div().flex_shrink_0().flex().justify_end().gap_2()
-                    .child(Self::button("Cancel", "paste-cancel", false)
+                    .child(Self::button(tr!("取消", "Cancel"), "paste-cancel", false)
                         .border_color(rgb(if !review.confirm_selected { GREEN } else { BORDER }))
                         .on_click(cx.listener(|this, _, window, cx| this.action(Action::CancelPaste, window, cx))))
-                    .child(Self::styled_button("Paste to this session", "paste-confirm",
+                    .child(Self::styled_button(tr!("粘贴到此会话", "Paste to this session"), "paste-confirm",
                         if review.confirm_selected { ButtonStyle::Danger } else { ButtonStyle::Standard })
                         .on_click(cx.listener(|this, _, window, cx| this.action(Action::ConfirmPaste, window, cx))))))
     }
 
     fn connection_drawer(&self, cx: &mut Context<Self>) -> gpui::Div {
+        let ssh_config = tr!("使用 SSH 配置", "SSH config");
         Self::modal_overlay()
             .p_4()
             .child(
@@ -2084,9 +2200,9 @@ impl Desktop {
                                     .text_size(px(16.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .child(if self.editing_connection.is_some() {
-                                        "Edit SSH target"
+                                        tr!("编辑 SSH 连接", "Edit SSH target")
                                     } else {
-                                        "New SSH connection"
+                                        tr!("新建 SSH 连接", "New SSH connection")
                                     }),
                             )
                             .child(Self::tag("OpenSSH", BLUE)),
@@ -2108,26 +2224,26 @@ impl Desktop {
                                     .child(
                                         div().flex_1().min_w_0().flex().flex_col().gap_3()
                                             .child(div().font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .child("Destination"))
-                                            .child(self.field(1, "Host or SSH alias", "Required", cx))
+                                                .child(tr!("连接目标", "Destination")))
+                                            .child(self.field(1, tr!("主机或 SSH 别名", "Host or SSH alias"), tr!("必填", "Required"), cx))
                                             .child(div().flex().gap_3()
-                                                .child(self.field(2, "User", "SSH config", cx))
-                                                .child(self.field(3, "Port", "SSH config", cx))),
+                                                .child(self.field(2, tr!("用户", "User"), ssh_config, cx))
+                                                .child(self.field(3, tr!("端口", "Port"), ssh_config, cx))),
                                     )
                                     .child(
                                         div().flex_1().min_w_0().flex().flex_col().gap_3()
                                             .child(div().font_weight(gpui::FontWeight::SEMIBOLD)
-                                                .child("Library"))
-                                            .child(self.field(0, "Display name", "Defaults to host", cx))
+                                                .child(tr!("连接库", "Library")))
+                                            .child(self.field(0, tr!("显示名称", "Display name"), tr!("默认使用主机名", "Defaults to host"), cx))
                                             .child(self.connection_button(
-                                                if self.input.advanced { "Hide advanced access" } else { "Advanced access..." },
+                                                if self.input.advanced { tr!("收起高级选项", "Hide advanced access") } else { tr!("高级选项…", "Advanced access...") },
                                                 "advanced-access", ConnectionButton::Advanced, cx,
                                             ))
                                             .when(!self.input.advanced && (!self.input.fields[4].text.is_empty() || !self.input.fields[5].text.is_empty()), |column| {
+                                                let identity = if self.input.fields[4].text.is_empty() { ssh_config } else { &self.input.fields[4].text };
+                                                let jump = if self.input.fields[5].text.is_empty() { ssh_config } else { &self.input.fields[5].text };
                                                 column.child(div().text_size(px(12.)).text_color(rgb(BLUE))
-                                                    .child(format!("Identity: {} / Jump: {}",
-                                                        if self.input.fields[4].text.is_empty() { "SSH config" } else { &self.input.fields[4].text },
-                                                        if self.input.fields[5].text.is_empty() { "SSH config" } else { &self.input.fields[5].text })))
+                                                    .child(tr!(format!("身份文件：{identity} / 跳板机：{jump}"), format!("Identity: {identity} / Jump: {jump}"))))
                                             }),
                                     ),
                             )
@@ -2135,13 +2251,13 @@ impl Desktop {
                                 fields.child(
                                     div().pt_3().border_t_1().border_color(rgb(BORDER)).flex().flex_col().gap_3()
                                         .child(div().flex().items_end().gap_2()
-                                            .child(self.field(4, "Identity file", "Optional private key path", cx))
-                                            .child(self.connection_button("Browse...", "browse-identity", ConnectionButton::Browse, cx).flex_shrink_0()))
-                                        .child(self.field(5, "Jump host", "Optional user@jump:port", cx)),
+                                            .child(self.field(4, tr!("身份文件", "Identity file"), tr!("私钥路径（可选）", "Optional private key path"), cx))
+                                            .child(self.connection_button(tr!("浏览…", "Browse..."), "browse-identity", ConnectionButton::Browse, cx).flex_shrink_0()))
+                                        .child(self.field(5, tr!("跳板机", "Jump host"), tr!("user@jump:port（可选）", "Optional user@jump:port"), cx)),
                                 )
                             })
                             .child(div().text_size(px(12.)).text_color(rgb(MUTED)).child(
-                                "Opens a separate SSH terminal. Host verification stays on; passwords are entered there.",
+                                tr!("连接时会打开独立终端，请在那里验证主机并输入密码。", "Opens a separate SSH terminal. Host verification stays on; passwords are entered there."),
                             ))
                             .when(!self.error.is_empty(), |drawer| {
                                 drawer.child(
@@ -2151,7 +2267,7 @@ impl Desktop {
                                         .child(self.error.clone()),
                                 )
                             })
-                            .when(!self.form_error.is_empty() && self.invalid_field.is_none(), |dialog| {
+                            .when(!self.form_error.is_empty(), |dialog| {
                                 dialog.child(
                                     div()
                                         .text_size(px(12.))
@@ -2175,24 +2291,24 @@ impl Desktop {
                                     .gap_2()
                                     .when(self.editing_connection.is_some(), |buttons| {
                                         buttons.child(self.connection_button(
-                                            "Remove...", "delete-connection", ConnectionButton::Delete, cx,
+                                            tr!("移除…", "Remove..."), "delete-connection", ConnectionButton::Delete, cx,
                                         ).text_color(rgb(RED)))
                                     })
                                     .child(div().flex_1())
                                     .child(self.connection_button(
-                                        "Cancel",
+                                        tr!("取消", "Cancel"),
                                         "cancel-connection",
                                         ConnectionButton::Cancel,
                                         cx,
                                     ))
                                     .child(self.connection_button(
-                                        "Save",
+                                        tr!("保存", "Save"),
                                         "save-connection",
                                         ConnectionButton::Save,
                                         cx,
                                     ))
                                     .child(self.connection_button(
-                                        "Connect",
+                                        tr!("连接", "Connect"),
                                         "connect",
                                         ConnectionButton::Connect,
                                         cx,
@@ -2201,9 +2317,9 @@ impl Desktop {
                             .child(
                                 div().text_size(px(12.)).text_color(rgb(MUTED)).child(
                                     if self.input.form_button.is_some() {
-                                        "Enter / Space: selected button   Ctrl+Enter: save & connect   Esc: cancel"
+                                        tr!("Enter / 空格 执行所选操作   Ctrl+Enter 保存并连接   Esc 取消", "Enter / Space: selected button   Ctrl+Enter: save & connect   Esc: cancel")
                                     } else {
-                                        "Enter: connect   Ctrl+Enter: save & connect   Esc: cancel"
+                                        tr!("Enter 连接   Ctrl+Enter 保存并连接   Esc 取消", "Enter: connect   Ctrl+Enter: save & connect   Esc: cancel")
                                     },
                                 ),
                             ),
@@ -2219,25 +2335,29 @@ impl Desktop {
             .expect("dialog requires close state");
         let (title, description, confirm) = match prompt.target {
             CloseTarget::Window => (
-                "Close the workbench?",
-                "Closing the workbench stops every local PTY process. Unsaved terminal work may be lost; remote programs may keep running.".to_owned(),
-                "Close all",
+                tr!("关闭所有会话？", "Close the workbench?"),
+                tr!("这会停止所有本地终端进程。未保存的内容可能丢失，远程程序可能继续运行。", "Closing the workbench stops every local PTY process. Unsaved terminal work may be lost; remote programs may keep running.").to_owned(),
+                tr!("全部关闭", "Close all"),
             ),
             CloseTarget::Tab(id) => {
                 let name = self.sessions.iter().find(|session| session.id == id)
-                    .map(|s| s.title.as_str()).unwrap_or("this session");
+                    .map(|s| s.title.as_str()).unwrap_or(tr!("此会话", "this session"));
                 (
-                    "Close this session?",
-                    format!("Closing {name} stops its local PTY process. Unsaved terminal work may be lost; remote programs may keep running."),
-                    "Close session",
+                    tr!("关闭此会话？", "Close this session?"),
+                    tr!(format!("关闭「{name}」会停止其本地终端进程。未保存的内容可能丢失，远程程序可能继续运行。"),
+                        format!("Closing {name} stops its local PTY process. Unsaved terminal work may be lost; remote programs may keep running.")),
+                    tr!("关闭会话", "Close session"),
                 )
             }
-            CloseTarget::Connection(index) => (
-                "Remove saved target?",
-                format!("Remove {} from the connection library? Open sessions and remote programs are not affected.",
-                    self.settings.connections.get(index).map(|c| c.name.as_str()).unwrap_or("this target")),
-                "Remove target",
-            ),
+            CloseTarget::Connection(index) => {
+                let name = self.settings.connections.get(index).map(|c| c.name.as_str()).unwrap_or(tr!("此连接", "this target"));
+                (
+                    tr!("移除已保存的连接？", "Remove saved target?"),
+                    tr!(format!("从连接库移除「{name}」？现有会话和远程程序不受影响。"),
+                        format!("Remove {name} from the connection library? Open sessions and remote programs are not affected.")),
+                    tr!("移除连接", "Remove target"),
+                )
+            }
         };
         Self::modal_overlay().child(
             Self::dialog_panel()
@@ -2251,12 +2371,10 @@ impl Desktop {
                         .child(title),
                 )
                 .child(description)
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .text_color(rgb(MUTED))
-                        .child("Enter: selected button. Esc: cancel. Tab / arrows: select."),
-                )
+                .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(tr!(
+                    "Enter 执行所选操作，Esc 取消，Tab 或方向键切换。",
+                    "Enter: selected button. Esc: cancel. Tab / arrows: select."
+                )))
                 .child(
                     div()
                         .flex()
@@ -2265,9 +2383,9 @@ impl Desktop {
                         .child(
                             Self::button(
                                 if matches!(prompt.target, CloseTarget::Connection(_)) {
-                                    "Keep target"
+                                    tr!("保留连接", "Keep target")
                                 } else {
-                                    "Keep session"
+                                    tr!("保留会话", "Keep session")
                                 },
                                 "keep-session",
                                 !prompt.confirm_selected,
@@ -2331,24 +2449,25 @@ impl Render for Desktop {
             .on_key_down(cx.listener(Self::key))
             .child(self.header(window, cx));
         if !self.error.is_empty() && self.input.surface != Surface::Connection {
-            root =
-                root.child(
-                    div()
-                        .px_3()
-                        .py_1()
-                        .flex()
-                        .gap_3()
-                        .items_center()
-                        .bg(rgb(ERROR_SURFACE))
-                        .text_color(rgb(RED))
-                        .child(div().flex_1().child(self.error.clone()))
-                        .child(Self::button("Dismiss", "dismiss-error", false).on_click(
+            root = root.child(
+                div()
+                    .px_3()
+                    .py_1()
+                    .flex()
+                    .gap_3()
+                    .items_center()
+                    .bg(rgb(ERROR_SURFACE))
+                    .text_color(rgb(RED))
+                    .child(div().flex_1().child(self.error.clone()))
+                    .child(
+                        Self::button(tr!("关闭", "Dismiss"), "dismiss-error", false).on_click(
                             cx.listener(|this, _, _, cx| {
                                 this.error.clear();
                                 cx.notify();
                             }),
-                        )),
-                );
+                        ),
+                    ),
+            );
         }
         root = root.child(
             div()
@@ -2362,33 +2481,6 @@ impl Render for Desktop {
                 })
                 .child(self.stage(cx)),
         );
-        if !self.notice.is_empty() {
-            root = root.child(
-                div()
-                    .absolute()
-                    .bottom(px(42.))
-                    .right_3()
-                    .max_w(px(540.))
-                    .px_3()
-                    .py_2()
-                    .rounded(px(6.))
-                    .border_1()
-                    .border_color(rgb(BORDER))
-                    .shadow_lg()
-                    .flex()
-                    .gap_3()
-                    .items_center()
-                    .bg(rgb(RAISED))
-                    .text_color(rgb(INK))
-                    .child(div().flex_1().child(self.notice.clone()))
-                    .child(Self::toolbar_button("Dismiss", "dismiss-notice").on_click(
-                        cx.listener(|this, _, _, cx| {
-                            this.notice.clear();
-                            cx.notify();
-                        }),
-                    )),
-            );
-        }
         // Empty workspaces also route late native text commits through the input policy.
         if self.input.surface == Surface::Board {
             let view = cx.entity();

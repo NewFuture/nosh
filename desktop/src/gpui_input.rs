@@ -4,6 +4,7 @@ use alacritty_terminal::term::TermMode;
 use eframe::egui;
 use gpui::KeyDownEvent;
 use nosh_desktop::terminal::keyboard_input;
+use nosh_platform::tr;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Surface {
@@ -59,6 +60,14 @@ pub struct ClosePrompt {
 pub const MAX_PASTE_BYTES: usize = 1024 * 1024;
 const QUICK_PASTE_BYTES: usize = 1024;
 
+fn paste_too_large() -> String {
+    tr!(
+        "粘贴内容超过 1 MiB，未发送。",
+        "Paste exceeds the 1 MiB limit. Nothing was sent."
+    )
+    .into()
+}
+
 pub struct PasteReview {
     pub target: u64,
     pub text: String,
@@ -69,7 +78,7 @@ pub struct PasteReview {
 impl PasteReview {
     pub fn new(target: u64, text: String) -> Result<Self, String> {
         if text.len() > MAX_PASTE_BYTES {
-            return Err("Paste exceeds the 1 MiB limit. Nothing was sent.".into());
+            return Err(paste_too_large());
         }
         let mut lines = 1;
         let mut chars = text.chars().peekable();
@@ -116,7 +125,10 @@ impl PasteReview {
             }
         }
         if consumed < self.text.len() {
-            preview.push_str("\n[Preview clipped; confirmation sends the full clipboard text.]");
+            preview.push_str(tr!(
+                "\n[预览已截断，确认后将发送全部剪贴板文本。]",
+                "\n[Preview clipped; confirmation sends the full clipboard text.]"
+            ));
         }
         preview
     }
@@ -228,7 +240,11 @@ impl LineEditor {
             .unwrap_or_else(|| self.selection());
         let text: String = text.chars().filter(|ch| !ch.is_control()).collect();
         if self.text.len() - range.len() + text.len() > 4096 {
-            return Err("Text fields are limited to 4096 UTF-8 bytes.".into());
+            return Err(tr!(
+                "输入内容不能超过 4096 个 UTF-8 字节。",
+                "Text fields are limited to 4096 UTF-8 bytes."
+            )
+            .into());
         }
         self.text.replace_range(range.clone(), &text);
         self.cursor = range.start + text.len();
@@ -347,6 +363,37 @@ pub struct InputState {
 }
 
 impl InputState {
+    pub fn destination(&self) -> Result<(&str, Option<u16>), (usize, &'static str)> {
+        let host = self.fields[1].text.trim();
+        if host.is_empty() {
+            return Err((
+                1,
+                tr!(
+                    "请输入主机或 SSH 配置别名。",
+                    "Enter a host or an SSH config alias."
+                ),
+            ));
+        }
+        let port = self.fields[3].text.trim();
+        let port = if port.is_empty() {
+            None
+        } else {
+            match port.parse::<u16>() {
+                Ok(port) if port != 0 => Some(port),
+                _ => {
+                    return Err((
+                        3,
+                        tr!(
+                            "端口范围为 1 到 65535。",
+                            "Port must be between 1 and 65535."
+                        ),
+                    ));
+                }
+            }
+        };
+        Ok((host, port))
+    }
+
     pub fn terminal_enabled(&self) -> bool {
         self.closing.is_none()
             && self.pasting.is_none()
@@ -434,7 +481,7 @@ impl InputState {
             self.terminal_composition.clear();
             if needs_paste_confirmation(text) {
                 if text.len() > MAX_PASTE_BYTES {
-                    return Err("Paste exceeds the 1 MiB limit. Nothing was sent.".into());
+                    return Err(paste_too_large());
                 }
                 return Ok(Action::PasteText(text.to_owned()));
             }
@@ -453,7 +500,7 @@ impl InputState {
             self.editor_mut(target).replace(None, text)?;
         } else if self.terminal_enabled() {
             if text.len() > MAX_PASTE_BYTES {
-                return Err("Paste exceeds the 1 MiB limit. Nothing was sent.".into());
+                return Err(paste_too_large());
             }
             return Ok(Action::PasteText(text.to_owned()));
         }
@@ -928,6 +975,27 @@ mod tests {
             Action::CancelClose
         );
         assert_eq!(state.closing.unwrap().target, CloseTarget::Tab(42));
+    }
+
+    #[test]
+    fn destination_validation_follows_edits_without_resubmitting() {
+        let mut state = InputState::default();
+        state.set_surface(Surface::Connection);
+        state.field = 1;
+        assert_eq!(state.destination().unwrap_err().0, 1);
+        state.commit(None, "local").unwrap();
+        state.key(&key("tab"), TermMode::empty());
+        state.key(&key("tab"), TermMode::empty());
+        state.paste("65536").unwrap();
+        assert_eq!(state.destination().unwrap_err().0, 3);
+        state.key(&key("backspace"), TermMode::empty());
+        state.commit(None, "5").unwrap();
+        assert_eq!(state.destination(), Ok(("local", Some(65535))));
+        state.key(&key("ctrl-a"), TermMode::empty());
+        state.paste("0").unwrap();
+        assert_eq!(state.destination().unwrap_err().0, 3);
+        state.key(&key("backspace"), TermMode::empty());
+        assert_eq!(state.destination(), Ok(("local", None)));
     }
 
     #[test]
