@@ -156,7 +156,6 @@ pub struct Desktop {
     field_bounds: [Bounds<Pixels>; 7],
     field_layouts: [Option<ShapedLine>; 7],
     field_offsets: [Pixels; 7],
-    editing_connection: Option<usize>,
     connection_revision: u64,
     connections_visible: Option<bool>,
     tabs_scroll: ScrollHandle,
@@ -236,7 +235,6 @@ impl Desktop {
             field_bounds: Default::default(),
             field_layouts: Default::default(),
             field_offsets: [px(0.); 7],
-            editing_connection: None,
             connection_revision: 0,
             connections_visible: None,
             tabs_scroll: ScrollHandle::new(),
@@ -323,6 +321,7 @@ impl Desktop {
         title: String,
         kind: SessionKind,
         settings: BackendSettings,
+        just_saved: bool,
         cx: &mut Context<Self>,
     ) {
         if self.input.closing.is_some() || self.input.pasting.is_some() {
@@ -354,6 +353,10 @@ impl Desktop {
                 self.input.set_surface(Surface::Terminal);
                 self.selecting = false;
             }
+            Err(error) if just_saved => self.report_error(tr!(
+                format!("连接已保存，但无法启动终端：{error}"),
+                format!("Connection saved, but the terminal could not start: {error}")
+            )),
             Err(error) => self.report_error(tr!(
                 format!("无法启动终端：{error}"),
                 format!("Cannot start terminal: {error}")
@@ -369,6 +372,7 @@ impl Desktop {
                     format!("{} {}", tr!("本地", "Local"), self.next_id),
                     SessionKind::Local,
                     backend,
+                    false,
                     cx,
                 ),
                 Err(error) => {
@@ -398,6 +402,7 @@ impl Desktop {
                     connection.name.clone(),
                     SessionKind::Ssh(connection),
                     backend,
+                    save,
                     cx,
                 );
             }
@@ -421,12 +426,11 @@ impl Desktop {
     fn save_connection(&mut self, connection: &Connection) -> Result<(), String> {
         connection.validate()?;
         let mut settings = self.settings.clone();
-        if let Some(index) = self.editing_connection {
-            settings.connections[index] = connection.clone();
-        } else {
-            settings.connections.push(connection.clone());
-        }
-        self.persist_settings(settings)
+        let index = upsert_connection(&mut settings, self.input.editing_connection, connection);
+        self.persist_settings(settings)?;
+        // A failed PTY launch leaves this form open for a retry.
+        self.input.editing_connection = Some(index);
+        Ok(())
     }
 
     fn submit_connection(&mut self, connect: bool, save: bool, cx: &mut Context<Self>) {
@@ -506,13 +510,12 @@ impl Desktop {
         self.notice = None;
         self.selecting = false;
         if surface == Surface::Connection {
-            self.editing_connection = None;
+            self.input.editing_connection = None;
             self.input.fields = Default::default();
             self.input.field = 1;
             self.form_error.clear();
             self.validate_destination = false;
             self.input.advanced = false;
-            self.input.editing = false;
             self.connection_revision += 1;
         }
         window.focus(&self.focus);
@@ -527,8 +530,7 @@ impl Desktop {
             return;
         };
         self.show_surface(Surface::Connection, window, cx);
-        self.editing_connection = Some(index);
-        self.input.editing = true;
+        self.input.editing_connection = Some(index);
         self.input.advanced = !connection.identity.is_empty() || !connection.jump.is_empty();
         let values = [
             connection.name,
@@ -807,7 +809,7 @@ impl Desktop {
             Action::Write(bytes) => self.write(bytes),
             Action::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             Action::CopyTerminal => {
-                if self.input.terminal_enabled()
+                if self.input.background_enabled()
                     && let Some(text) = self
                         .sessions
                         .get(self.active)
@@ -882,7 +884,7 @@ impl Desktop {
             Action::ToggleAdvanced => self.input.advanced = !self.input.advanced,
             Action::BrowseIdentity => self.browse_identity(cx),
             Action::DeleteConnection => {
-                if let Some(index) = self.editing_connection {
+                if let Some(index) = self.input.editing_connection {
                     self.request_close(CloseTarget::Connection(index), window, cx);
                 }
             }
@@ -1619,7 +1621,6 @@ impl Desktop {
                             self.input.background_enabled(),
                             |button| {
                                 button.on_click(cx.listener(|this, _, window, cx| {
-                                    this.show_surface(Surface::Terminal, window, cx);
                                     this.action(Action::CopyTerminal, window, cx);
                                 }))
                             },
@@ -2199,7 +2200,7 @@ impl Desktop {
                                     .flex_1()
                                     .text_size(px(16.))
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                    .child(if self.editing_connection.is_some() {
+                                    .child(if self.input.editing_connection.is_some() {
                                         tr!("编辑 SSH 连接", "Edit SSH target")
                                     } else {
                                         tr!("新建 SSH 连接", "New SSH connection")
@@ -2289,7 +2290,7 @@ impl Desktop {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .when(self.editing_connection.is_some(), |buttons| {
+                                    .when(self.input.editing_connection.is_some(), |buttons| {
                                         buttons.child(self.connection_button(
                                             tr!("移除…", "Remove..."), "delete-connection", ConnectionButton::Delete, cx,
                                         ).text_color(rgb(RED)))
@@ -2657,5 +2658,41 @@ impl EntityInputHandler for Desktop {
                 .encode_utf16()
                 .count(),
         )
+    }
+}
+
+fn upsert_connection(
+    settings: &mut Settings,
+    editing: Option<usize>,
+    connection: &Connection,
+) -> usize {
+    if let Some(index) = editing {
+        settings.connections[index] = connection.clone();
+        index
+    } else {
+        settings.connections.push(connection.clone());
+        settings.connections.len() - 1
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retry_updates_the_new_record_not_an_identical_existing_target() {
+        let mut settings = Settings::default();
+        let mut target = Connection {
+            name: "work".into(),
+            host: "example.org".into(),
+            ..Default::default()
+        };
+        settings.connections.push(target.clone());
+        let index = upsert_connection(&mut settings, None, &target);
+        target.port = Some(2222);
+        upsert_connection(&mut settings, Some(index), &target);
+        assert_eq!(settings.connections.len(), 2);
+        assert_eq!(settings.connections[0].port, None);
+        assert_eq!(settings.connections[1], target);
     }
 }

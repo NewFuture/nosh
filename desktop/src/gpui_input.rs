@@ -357,7 +357,7 @@ pub struct InputState {
     pub form_button: Option<ConnectionButton>,
     pub terminal_composition: String,
     pub advanced: bool,
-    pub editing: bool,
+    pub editing_connection: Option<usize>,
     pub find: LineEditor,
     pub find_focus: usize,
 }
@@ -561,7 +561,7 @@ impl InputState {
                 if self.advanced {
                     order.extend([Ok(4), Err(ConnectionButton::Browse), Ok(5)]);
                 }
-                if self.editing {
+                if self.editing_connection.is_some() {
                     order.push(Err(ConnectionButton::Delete));
                 }
                 order.extend([
@@ -1228,7 +1228,7 @@ mod tests {
             state.fields[4].text, "existing-key",
             "collapsing access options must not discard them"
         );
-        state.editing = true;
+        state.editing_connection = Some(0);
         state.form_button = Some(ConnectionButton::Advanced);
         state.key(&key("tab"), TermMode::empty());
         assert_eq!(state.form_button, Some(ConnectionButton::Delete));
