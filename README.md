@@ -69,7 +69,7 @@ eval "$(nosh init bash)"
 
 ### 原生桌面终端
 
-可选的 **纯 Rust 桌面入口**提供真实本地 nosh 与 OpenSSH 多标签终端、本地 AI 命令
+可选的 **纯 Rust 桌面入口**提供真实本地 nosh 与 OpenSSH 多标签终端、AI 命令
 建议、连接保存及深浅主题，无需 WebView、Node 或浏览器服务。构建后在 Windows 运行：
 
 ```powershell

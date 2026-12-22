@@ -19,8 +19,14 @@ pub struct Connection {
 }
 
 impl Connection {
+    const NAME_LIMIT: usize = 80;
+
+    pub fn default_name(host: &str) -> String {
+        host[..host.floor_char_boundary(Self::NAME_LIMIT)].to_owned()
+    }
+
     pub fn validate(&self) -> Result<(), String> {
-        if self.name.trim().is_empty() || self.name.len() > 80 {
+        if self.name.trim().is_empty() || self.name.len() > Self::NAME_LIMIT {
             return Err(tr!(
                 "连接名称应为 1 到 80 个字节。",
                 "Connection name must contain 1-80 bytes."
@@ -304,6 +310,18 @@ mod tests {
         connection.jump.clear();
         connection.port = Some(0);
         assert!(connection.args().is_err());
+    }
+
+    #[test]
+    fn long_host_only_shortens_the_implicit_display_name() {
+        let host = format!("{}.{}.example", "a".repeat(50), "b".repeat(50));
+        let target = Connection {
+            name: Connection::default_name(&host),
+            host: host.clone(),
+            ..Default::default()
+        };
+        assert_eq!(target.args().unwrap().last(), Some(&host));
+        assert!(host.starts_with(&target.name));
     }
 
     #[test]

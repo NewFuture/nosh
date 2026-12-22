@@ -451,7 +451,7 @@ impl Desktop {
         let fields = &self.input.fields;
         let connection = Connection {
             name: if fields[0].text.trim().is_empty() {
-                host.to_owned()
+                Connection::default_name(host)
             } else {
                 fields[0].text.trim().to_owned()
             },
@@ -2562,7 +2562,8 @@ impl EntityInputHandler for Desktop {
 
     fn unmark_text(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         if let Some(target) = self.input.active_editor() {
-            self.input.editor_mut(target).marked = None;
+            self.input.editor_mut(target).unmark();
+            self.sync_find();
         }
         self.input.terminal_composition.clear();
         cx.notify();

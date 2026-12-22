@@ -134,6 +134,68 @@ fn capture(
 }
 
 #[cfg(unix)]
+fn exited(child: &std::process::Child) -> io::Result<bool> {
+    // WNOWAIT pins the leader PID until we finish signalling its process group.
+    let mut info: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    if unsafe {
+        libc::waitid(
+            libc::P_PID,
+            child.id() as libc::id_t,
+            &raw mut info,
+            libc::WEXITED | libc::WNOHANG | libc::WNOWAIT,
+        )
+    } != 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    #[cfg(target_os = "linux")]
+    let pid = unsafe { info.si_pid() };
+    #[cfg(not(target_os = "linux"))]
+    let pid = info.si_pid;
+    Ok(pid != 0)
+}
+
+#[cfg(target_os = "macos")]
+fn only_exited_leader(child: &std::process::Child) -> io::Result<bool> {
+    if !exited(child)? {
+        return Ok(false);
+    }
+    let pid = child.id() as libc::pid_t;
+    let mut members = [0 as libc::pid_t; 2];
+    // Darwin reports zero for both an empty group and a failed enumeration.
+    // SAFETY: errno is thread-local; the buffer holds two writable PID slots.
+    let count = unsafe {
+        *libc::__error() = 0;
+        libc::proc_listpgrppids(
+            pid,
+            members.as_mut_ptr().cast(),
+            std::mem::size_of_val(&members) as i32,
+        )
+    };
+    Ok(match count {
+        0 => io::Error::last_os_error().raw_os_error() == Some(0),
+        1 => members[0] == pid,
+        _ => false,
+    })
+}
+
+#[cfg(unix)]
+fn stop_group(child: &std::process::Child) -> io::Result<()> {
+    // SAFETY: the unreaped child owns this dedicated process group.
+    if unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    match error.raw_os_error() {
+        Some(libc::ESRCH) => Ok(()),
+        // Darwin can reject a signal when only the zombie leader remains.
+        #[cfg(target_os = "macos")]
+        Some(libc::EPERM) if only_exited_leader(child)? => Ok(()),
+        _ => Err(error),
+    }
+}
+
+#[cfg(unix)]
 fn capture(
     command: &mut std::process::Command,
     cancel: &AtomicBool,
@@ -151,14 +213,16 @@ fn capture(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
     let mut child = command.spawn()?;
+    // Keep the read ends open until cleanup so an overflowing writer cannot
+    // race the group signal by exiting on a broken pipe.
+    let mut stdout = child.stdout.take();
+    let mut stderr = child.stderr.take();
     let result = (|| {
-        let mut stdout = child
-            .stdout
-            .take()
+        let stdout = stdout
+            .as_mut()
             .ok_or_else(|| io::Error::other("missing stdout"))?;
-        let mut stderr = child
-            .stderr
-            .take()
+        let stderr = stderr
+            .as_mut()
             .ok_or_else(|| io::Error::other("missing stderr"))?;
         for fd in [stdout.as_raw_fd(), stderr.as_raw_fd()] {
             // SAFETY: both owned pipe descriptors remain valid throughout capture.
@@ -189,8 +253,8 @@ fn capture(
             let mut remaining = OUTPUT_LIMIT - out.len() - err.len();
             let mut exceeded = false;
             for (pipe, bytes) in [
-                (&mut stdout as &mut dyn Read, &mut out),
-                (&mut stderr as &mut dyn Read, &mut err),
+                (&mut *stdout as &mut dyn Read, &mut out),
+                (&mut *stderr as &mut dyn Read, &mut err),
             ] {
                 match pipe.read(&mut buffer) {
                     Ok(0) => done += 1,
@@ -208,39 +272,29 @@ fn capture(
                 }
             }
             if exceeded {
-                return Ok(Captured {
-                    stdout: out,
-                    stderr: err,
-                    success: false,
-                    status: "incomplete".into(),
-                    complete: false,
-                });
+                return Ok((out, err, false));
             }
-            if done == 2
-                && let Some(status) = child.try_wait()?
-            {
-                return Ok(Captured {
-                    stdout: out,
-                    stderr: err,
-                    success: status.success(),
-                    status: status.to_string(),
-                    complete: true,
-                });
+            if done == 2 && exited(&child)? {
+                return Ok((out, err, true));
             }
             std::thread::sleep(Duration::from_millis(10));
         }
     })();
-    // SAFETY: a negative PID addresses only this child's newly created process group.
-    let killed = unsafe { libc::kill(-(child.id() as i32), libc::SIGKILL) };
-    let cleanup = if killed < 0 && io::Error::last_os_error().raw_os_error() != Some(libc::ESRCH) {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
-    };
+    let cleanup = stop_group(&child);
+    if cleanup.is_err() {
+        child.kill()?;
+    }
     let waited = child.wait();
     cleanup?;
-    waited?;
-    result
+    let status = waited?;
+    let (stdout, stderr, complete) = result?;
+    Ok(Captured {
+        stdout,
+        stderr,
+        success: status.success(),
+        status: status.to_string(),
+        complete,
+    })
 }
 
 #[cfg(test)]

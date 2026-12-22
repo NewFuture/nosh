@@ -36,7 +36,6 @@ struct Session {
     backend: Option<TerminalBackend>,
     state: String,
     running: bool,
-    title: String,
     draft: String,
     answer: String,
     answer_error: bool,
@@ -64,7 +63,7 @@ pub struct Desktop {
     show_assistant: bool,
     show_connections: bool,
     show_settings: bool,
-    appearance_draft: Option<Settings>,
+    appearance_draft: Option<(bool, f32)>,
     connection_form: Option<ConnectionForm>,
     confirm_close: Option<u64>,
     confirm_exit: bool,
@@ -211,7 +210,6 @@ impl Desktop {
                     backend: Some(backend),
                     state: "Process running".into(),
                     running: true,
-                    title: String::new(),
                     draft: String::new(),
                     answer: String::new(),
                     answer_error: false,
@@ -257,25 +255,6 @@ impl Desktop {
                 continue;
             };
             match event {
-                PtyEvent::Title(title) => {
-                    session.title = title
-                        .chars()
-                        .filter(|ch| !ch.is_control())
-                        .take(120)
-                        .collect();
-                }
-                PtyEvent::ResetTitle => session.title.clear(),
-                event @ (PtyEvent::PtyWrite(_)
-                | PtyEvent::TextAreaSizeRequest(_)
-                | PtyEvent::ColorRequest(..))
-                    if session.running =>
-                {
-                    if let Some(backend) = &mut session.backend
-                        && let Err(error) = backend.reply(event)
-                    {
-                        self.error = format!("Terminal protocol response failed: {error}");
-                    }
-                }
                 PtyEvent::ChildExit(code) => {
                     session.running = false;
                     session.state = format!("Exited with code {code}");
@@ -353,7 +332,7 @@ impl Desktop {
                 ui.horizontal_centered(|ui| {
                     ui.add_space(10.0);
                     ui.label(
-                        RichText::new("Local inference / offline")
+                        RichText::new("AI: configured backend")
                             .size(11.0)
                             .color(GREEN),
                     );
@@ -380,53 +359,90 @@ impl Desktop {
         if !self.show_connections {
             return;
         }
-        egui::SidePanel::left("connections").default_width(215.0).width_range(170.0..=300.0).show(ctx, |ui| {
-            ui.add_space(18.0);
-            ui.horizontal(|ui| {
-                ui.label(RichText::new("WORKSPACE").size(11.0).weak().strong());
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.small_button("+ SSH").clicked() { self.connection_form = Some(ConnectionForm::default()); }
-                });
-            });
-            ui.add_space(25.0);
-            ui.label(RichText::new("ON THIS DEVICE").size(10.0).weak());
-            ui.add_space(5.0);
-            if ui.button("This computer    +").on_hover_text("Open another independent local nosh session").clicked() { self.new_local(ctx); }
-            ui.label(RichText::new(self.folder.display().to_string()).size(10.0).weak());
-            ui.add_space(28.0);
-            ui.label(RichText::new("SSH CONNECTIONS").size(10.0).weak());
-            ui.add_space(8.0);
-            let mut connect = None;
-            let mut remove = None;
-            for (index, connection) in self.settings.connections.iter().enumerate() {
+        egui::SidePanel::left("connections")
+            .default_width(215.0)
+            .width_range(170.0..=300.0)
+            .show(ctx, |ui| {
+                ui.add_space(18.0);
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        if ui.button(&connection.name).clicked() { connect = Some(connection.clone()); }
-                        ui.label(RichText::new(connection.target()).size(10.0).weak());
-                    });
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                        if ui.small_button("x").on_hover_text("Remove saved connection (does not close sessions)").clicked() { remove = Some(index); }
+                    ui.label(RichText::new("WORKSPACE").size(11.0).weak().strong());
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.small_button("+ SSH").clicked() {
+                            self.connection_form = Some(ConnectionForm::default());
+                        }
                     });
                 });
-                ui.add_space(7.0);
-            }
-            if let Some(connection) = connect { self.new_ssh(ctx, connection); }
-            if let Some(index) = remove {
-                let mut next = self.settings.clone();
-                next.connections.remove(index);
-                self.persist(next);
-            }
-            if self.settings.connections.is_empty() {
-                ui.label(RichText::new("No saved hosts yet.\nUse a hostname or your\nOpenSSH config alias.").size(11.0).weak());
-            }
-            ui.add_space(10.0);
-            if ui.button("+ New connection").clicked() { self.connection_form = Some(ConnectionForm::default()); }
-            ui.add_space(30.0);
-            ui.separator();
-            ui.add_space(10.0);
-            ui.label(RichText::new("Your machine. Your models.").size(11.0).color(GREEN));
-            ui.label(RichText::new("Passwords and host verification\nstay in the SSH terminal.\nNothing is sent to a cloud API.").size(10.0).weak());
-        });
+                ui.add_space(25.0);
+                ui.label(RichText::new("ON THIS DEVICE").size(10.0).weak());
+                ui.add_space(5.0);
+                if ui
+                    .button("This computer    +")
+                    .on_hover_text("Open another independent local nosh session")
+                    .clicked()
+                {
+                    self.new_local(ctx);
+                }
+                ui.label(
+                    RichText::new(self.folder.display().to_string())
+                        .size(10.0)
+                        .weak(),
+                );
+                ui.add_space(28.0);
+                ui.label(RichText::new("SSH CONNECTIONS").size(10.0).weak());
+                ui.add_space(8.0);
+                let mut connect = None;
+                let mut remove = None;
+                for (index, connection) in self.settings.connections.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            if ui.button(&connection.name).clicked() {
+                                connect = Some(connection.clone());
+                            }
+                            ui.label(RichText::new(connection.target()).size(10.0).weak());
+                        });
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
+                            if ui
+                                .small_button("x")
+                                .on_hover_text("Remove saved connection (does not close sessions)")
+                                .clicked()
+                            {
+                                remove = Some(index);
+                            }
+                        });
+                    });
+                    ui.add_space(7.0);
+                }
+                if let Some(connection) = connect {
+                    self.new_ssh(ctx, connection);
+                }
+                if let Some(index) = remove {
+                    let mut next = self.settings.clone();
+                    next.connections.remove(index);
+                    self.persist(next);
+                }
+                if self.settings.connections.is_empty() {
+                    ui.label(
+                        RichText::new(
+                            "No saved hosts yet.\nUse a hostname or your\nOpenSSH config alias.",
+                        )
+                        .size(11.0)
+                        .weak(),
+                    );
+                }
+                ui.add_space(10.0);
+                if ui.button("+ New connection").clicked() {
+                    self.connection_form = Some(ConnectionForm::default());
+                }
+                ui.add_space(30.0);
+                ui.separator();
+                ui.add_space(10.0);
+                ui.label(RichText::new("OpenSSH").size(11.0).color(GREEN));
+                ui.label(
+                    RichText::new("Passwords and host verification\nstay in the SSH terminal.")
+                        .size(10.0)
+                        .weak(),
+                );
+            });
     }
 
     fn assistant(&mut self, ctx: &egui::Context) {
@@ -436,7 +452,7 @@ impl Desktop {
         egui::SidePanel::right("assistant").default_width(320.0).width_range(270.0..=500.0).show(ctx, |ui| {
             ui.add_space(20.0);
             ui.label(RichText::new("A second pair of eyes.").size(18.0).strong());
-            ui.label(RichText::new("Real local AI. No automatic execution.").size(11.0).weak());
+            ui.label(RichText::new("No automatic execution.").size(11.0).weak());
             ui.add_space(15.0);
             ui.separator();
             let Some(index) = self.active_index() else { ui.label("Open a local terminal to begin."); return; };
@@ -453,7 +469,7 @@ impl Desktop {
                 return;
             }
             ui.label(RichText::new(format!("Project folder: {}", session.folder.display())).size(10.0).weak());
-            ui.label(RichText::new("Suggestions use a separate read-only shell in this folder, not this terminal's live cwd or variables.").size(10.0).weak());
+            ui.label(RichText::new("Suggestions use a separate read-only shell in this folder, not this terminal's live cwd or variables. If an API backend is configured, Generate sends your description to that endpoint even in offline mode.").size(10.0).weak());
             ui.add_space(15.0);
             let busy = session.job.is_some();
             ui.add_enabled(!busy && session.running, egui::TextEdit::multiline(&mut session.draft).hint_text("Describe the command you need...").desired_rows(4).desired_width(f32::INFINITY).char_limit(8192));
@@ -472,7 +488,7 @@ impl Desktop {
                     if ui.button("Stop").clicked() { job.cancel(); }
                 }
             });
-            if busy { ui.label(RichText::new("Loading model / generating locally...").size(11.0).weak()); }
+            if busy { ui.label(RichText::new("Generating suggestion...").size(11.0).weak()); }
             if another_job { ui.label(RichText::new("Another terminal is generating a suggestion.").size(11.0).weak()); }
             ui.add_space(15.0);
             egui::ScrollArea::vertical().id_salt(("answer", session.id)).max_height(ui.available_height() - 115.0).show(ui, |ui| {
@@ -490,8 +506,8 @@ impl Desktop {
             });
             ui.add_space(15.0);
             ui.separator();
-            ui.label(RichText::new("Model required").strong().size(11.0));
-            ui.label(RichText::new("Uses installed models only. To install, run `nosh model pull` in the terminal. Downloads require your explicit action.").size(11.0).weak());
+            ui.label(RichText::new("Local models").strong().size(11.0));
+            ui.label(RichText::new("For local inference, install a model with `nosh model pull` in the terminal. Downloads require your explicit action.").size(11.0).weak());
             ui.add_space(8.0);
             ui.label(RichText::new("For a full Agent, type # followed by a space and your task in nosh. Its real approvals remain in the terminal.").size(11.0).weak());
         });
@@ -515,7 +531,7 @@ impl Desktop {
                     if ui.button("+").on_hover_text("New local terminal").clicked() { self.new_local(ctx); }
                 });
             });
-            if let Some(id) = select { self.active = Some(id); self.terminal_focus = true; }
+            if let Some(id) = select.take() { self.active = Some(id); self.terminal_focus = true; }
             if let Some(id) = close { self.confirm_close = Some(id); }
             ui.separator();
             let Some(index) = self.active_index() else {
@@ -650,15 +666,15 @@ impl Desktop {
             return;
         }
         let mut open = true;
-        let mut next = self
+        let (mut dark, mut font_size) = self
             .appearance_draft
             .take()
-            .unwrap_or_else(|| self.settings.clone());
+            .unwrap_or((self.settings.dark, self.settings.font_size));
         egui::Window::new("Settings").open(&mut open).collapsible(false).default_width(450.0).show(ctx, |ui| {
             ui.heading("Small details. Better flow.");
             ui.add_space(15.0);
-            ui.checkbox(&mut next.dark, "Dark appearance");
-            ui.add(egui::Slider::new(&mut next.font_size, 10.0..=24.0).text("Terminal font size"));
+            ui.checkbox(&mut dark, "Dark appearance");
+            ui.add(egui::Slider::new(&mut font_size, 10.0..=24.0).text("Terminal font size"));
             ui.separator();
             ui.label("nosh executable");
             match &self.nosh {
@@ -670,10 +686,12 @@ impl Desktop {
             ui.label("Desktop settings");
             if let Some(path) = &self.settings_path { ui.label(RichText::new(path.display().to_string()).monospace().size(11.0)); }
             ui.label(RichText::new("Only connection metadata and appearance are saved. No terminal output, passwords, tasks or model responses are persisted.").weak().size(11.0));
-            if ui.add_enabled(self.settings_writable, egui::Button::new("Save appearance")).clicked() && self.persist(next.clone()) { self.apply_style(ctx); }
+            if ui.add_enabled(self.settings_writable, egui::Button::new("Save appearance")).clicked()
+                && self.persist(Settings { dark, font_size, ..self.settings.clone() })
+            { self.apply_style(ctx); }
         });
         self.show_settings = open;
-        self.appearance_draft = open.then_some(next);
+        self.appearance_draft = open.then_some((dark, font_size));
     }
 
     fn confirmations(&mut self, ctx: &egui::Context) {
@@ -705,7 +723,7 @@ impl Desktop {
                 .collapsible(false)
                 .resizable(false)
                 .show(ctx, |ui| {
-                    ui.label("Close all terminal sessions and cancel local AI requests?");
+                    ui.label("Close all terminal sessions and cancel AI requests?");
                     ui.label("Closing an SSH transport does not guarantee remote commands stop.");
                     ui.horizontal(|ui| {
                         if ui.button("Keep working").clicked() {

@@ -1,8 +1,8 @@
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::Sender;
-use std::sync::{Arc, OnceLock};
+use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
 
 use alacritty_terminal::event::{EventListener, WindowSize};
@@ -33,7 +33,7 @@ pub struct EventProxy {
     id: u64,
     sender: Sender<(u64, PtyEvent)>,
     wake: Arc<dyn Fn() + Send + Sync>,
-    channel: Arc<OnceLock<EventLoopSender>>,
+    replies: Sender<Option<(PtyEvent, WindowSize)>>,
     size: Arc<FairMutex<WindowSize>>,
     content_revision: Arc<AtomicU64>,
 }
@@ -43,27 +43,23 @@ impl EventListener for EventProxy {
         if matches!(event, PtyEvent::Wakeup) {
             self.content_revision.fetch_add(1, Ordering::Release);
         }
-        if let Some(bytes) = TerminalBackend::protocol_response(&event, *self.size.lock()) {
-            let result = self
-                .channel
-                .get()
-                .ok_or_else(|| "PTY channel is not initialized".to_owned())
-                .and_then(|channel| {
-                    channel
-                        .send(Msg::Input(bytes.into()))
-                        .map_err(|error| error.to_string())
-                });
-            match result {
-                Ok(()) => return,
-                Err(error) => eprintln!(
-                    "nosh-desktop: terminal {} protocol response: {error}",
-                    self.id
-                ),
-            }
-        }
         match event {
+            PtyEvent::PtyWrite(_)
+            | PtyEvent::TextAreaSizeRequest(_)
+            | PtyEvent::ColorRequest(..) => {
+                // Alacritty calls us with the grid locked. Never wait here for
+                // a reply that may itself need to read the grid's OSC colors.
+                if let Err(error) = self.replies.send(Some((event, *self.size.lock()))) {
+                    eprintln!("nosh-desktop: terminal {} protocol queue: {error}", self.id);
+                }
+                return;
+            }
             PtyEvent::Wakeup | PtyEvent::MouseCursorDirty | PtyEvent::CursorBlinkingChange => {}
-            PtyEvent::ClipboardLoad(..) | PtyEvent::ClipboardStore(..) | PtyEvent::Bell => return,
+            PtyEvent::ClipboardLoad(..)
+            | PtyEvent::ClipboardStore(..)
+            | PtyEvent::Bell
+            | PtyEvent::Title(_)
+            | PtyEvent::ResetTitle => return,
             event => {
                 if self.sender.send((self.id, event)).is_err() {
                     eprintln!("nosh-desktop: terminal {} event receiver closed", self.id);
@@ -82,6 +78,8 @@ pub struct TerminalBackend {
     term: Arc<FairMutex<Term<EventProxy>>>,
     channel: EventLoopSender,
     worker: Option<PtyWorker>,
+    replies: Sender<Option<(PtyEvent, WindowSize)>>,
+    reply_worker: Option<JoinHandle<()>>,
     size: WindowSize,
     reply_size: Arc<FairMutex<WindowSize>>,
     content_revision: Arc<AtomicU64>,
@@ -115,13 +113,13 @@ impl TerminalBackend {
             cell_height: 18,
         };
         let reply_size = Arc::new(FairMutex::new(size));
-        let reply_channel = Arc::new(OnceLock::new());
+        let (replies, requests) = mpsc::channel();
         let content_revision = Arc::new(AtomicU64::new(0));
         let proxy = EventProxy {
             id,
             sender,
             wake,
-            channel: reply_channel.clone(),
+            replies: replies.clone(),
             size: reply_size.clone(),
             content_revision: content_revision.clone(),
         };
@@ -132,10 +130,13 @@ impl TerminalBackend {
             args: settings.args.iter().map(|arg| quote_windows(arg)).collect(),
             ..settings
         };
+        let mut env = settings.env;
+        env.entry("TERM".into())
+            .or_insert_with(|| "xterm-256color".into());
         let options = tty::Options {
             shell: Some(tty::Shell::new(settings.shell, settings.args)),
             working_directory: settings.working_directory,
-            env: settings.env,
+            env,
             ..Default::default()
         };
         let pty = tty::new(&options, size, id)?;
@@ -149,15 +150,28 @@ impl TerminalBackend {
         )));
         let event_loop = EventLoop::new(term.clone(), proxy, pty, true, false)?;
         let channel = event_loop.channel();
-        reply_channel
-            .set(channel.clone())
-            .map_err(|_| io::Error::other("PTY channel initialized twice"))?;
+        let grid = term.clone();
+        let output = channel.clone();
+        let reply_worker = std::thread::Builder::new()
+            .name("desktop-pty-replies".into())
+            .spawn(move || {
+                while let Ok(Some((event, size))) = requests.recv() {
+                    if let Some(bytes) = Self::protocol_response(&event, size, &grid)
+                        && let Err(error) = output.send(Msg::Input(bytes.into()))
+                    {
+                        eprintln!("nosh-desktop: terminal {id} protocol response: {error}");
+                        break;
+                    }
+                }
+            })?;
         let worker = Some(event_loop.spawn());
         Ok(Self {
             id,
             term,
             channel,
             worker,
+            replies,
+            reply_worker: Some(reply_worker),
             size,
             reply_size,
             content_revision,
@@ -213,10 +227,6 @@ impl TerminalBackend {
         Ok(())
     }
 
-    pub fn reply(&self, event: PtyEvent) -> io::Result<()> {
-        Self::protocol_response(&event, self.size).map_or(Ok(()), |bytes| self.write(bytes))
-    }
-
     /// Monotonic PTY update/layout publication; reading it never consumes an update.
     /// Read while holding the model lock when caching grid-derived data.
     pub fn content_revision(&self) -> u64 {
@@ -228,20 +238,24 @@ impl TerminalBackend {
         &self.term
     }
 
-    fn protocol_response(event: &PtyEvent, size: WindowSize) -> Option<Vec<u8>> {
+    fn protocol_response(
+        event: &PtyEvent,
+        size: WindowSize,
+        grid: &FairMutex<Term<EventProxy>>,
+    ) -> Option<Vec<u8>> {
         match event {
             PtyEvent::PtyWrite(text) => Some(text.as_bytes().to_vec()),
             PtyEvent::TextAreaSizeRequest(formatter) => Some(formatter(size).into_bytes()),
             PtyEvent::ColorRequest(index, formatter) => {
-                let color = palette(*index);
-                Some(
-                    formatter(Rgb {
+                let rgb = grid.lock().colors()[*index].unwrap_or_else(|| {
+                    let color = palette(*index);
+                    Rgb {
                         r: color.r(),
                         g: color.g(),
                         b: color.b(),
-                    })
-                    .into_bytes(),
-                )
+                    }
+                });
+                Some(formatter(rgb).into_bytes())
             }
             _ => None,
         }
@@ -455,6 +469,12 @@ impl Drop for TerminalBackend {
             if worker.join().is_err() {
                 eprintln!("nosh-desktop: terminal {} I/O worker panicked", self.id);
             }
+        }
+        let _ = self.replies.send(None);
+        if let Some(worker) = self.reply_worker.take()
+            && worker.join().is_err()
+        {
+            eprintln!("nosh-desktop: terminal {} reply worker panicked", self.id);
         }
     }
 }
@@ -680,6 +700,40 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn background_pty_replies_with_overridden_and_reset_colors_without_title_events() {
+        let (sender, events) = mpsc::channel();
+        let settings = BackendSettings {
+            shell: "/bin/sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"
+                stty raw -echo || exit 1
+                printf '\033]2;unused\007\033]11;#123456\007\033]11;?\007'
+                read_color() {
+                    expected=$(printf '\033]11;rgb:%s\007' "$1")
+                    actual=$(dd bs=1 count="${#expected}" 2>/dev/null)
+                    [ "$actual" = "$expected" ] || exit 2
+                }
+                read_color 1212/3434/5656
+                printf '\033]111\007\033]11;?\007'
+                read_color 1c1c/1e1e/2626
+                printf 'colors-ok:%s' "$TERM"
+            "#
+                .into(),
+            ],
+            ..Default::default()
+        };
+        let terminal = TerminalBackend::with_wake(1, Arc::new(|| {}), sender, settings).unwrap();
+        wait_for(&terminal, &events, "colors-ok:xterm-256color");
+        assert!(
+            !events
+                .try_iter()
+                .any(|(_, event)| matches!(event, PtyEvent::Title(_) | PtyEvent::ResetTitle))
+        );
+    }
+
     #[test]
     fn native_pty_roundtrip_resize_and_real_exit_status() {
         let (sender, events) = mpsc::channel();
@@ -722,11 +776,9 @@ mod tests {
         terminal.write(b"exit 7\r".to_vec()).unwrap();
         let start = Instant::now();
         loop {
-            if let Ok((_, event)) = events.recv_timeout(Duration::from_millis(100)) {
-                if matches!(event, PtyEvent::ChildExit(7)) {
-                    break;
-                }
-                terminal.reply(event).unwrap();
+            if let Ok((_, PtyEvent::ChildExit(7))) = events.recv_timeout(Duration::from_millis(100))
+            {
+                break;
             }
             assert!(
                 start.elapsed() < Duration::from_secs(5),
@@ -773,12 +825,11 @@ mod tests {
         let start = Instant::now();
         let mut exit = None;
         while start.elapsed() < Duration::from_secs(10) {
-            if let Ok((_, event)) = events.recv_timeout(Duration::from_millis(100)) {
-                if let PtyEvent::ChildExit(code) = event {
-                    exit = Some(code);
-                    break;
-                }
-                terminal.reply(event).unwrap();
+            if let Ok((_, PtyEvent::ChildExit(code))) =
+                events.recv_timeout(Duration::from_millis(100))
+            {
+                exit = Some(code);
+                break;
             }
         }
         assert_eq!(

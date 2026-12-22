@@ -200,6 +200,7 @@ pub struct LineEditor {
     pub cursor: usize,
     pub anchor: usize,
     pub marked: Option<Range<usize>>,
+    before_mark: Option<(String, usize, usize)>,
 }
 
 impl LineEditor {
@@ -234,6 +235,16 @@ impl LineEditor {
     }
 
     pub fn replace(&mut self, range: Option<Range<usize>>, text: &str) -> Result<(), String> {
+        self.replace_text(range, text)?;
+        self.unmark();
+        Ok(())
+    }
+
+    fn replace_text(
+        &mut self,
+        range: Option<Range<usize>>,
+        text: &str,
+    ) -> Result<Range<usize>, String> {
         let range = range
             .map(|range| self.byte_range(range))
             .or_else(|| self.marked.clone())
@@ -249,29 +260,36 @@ impl LineEditor {
         self.text.replace_range(range.clone(), &text);
         self.cursor = range.start + text.len();
         self.anchor = self.cursor;
-        self.marked = None;
-        Ok(())
+        Ok(range.start..self.cursor)
     }
 
     pub fn mark(&mut self, range: Option<Range<usize>>, text: &str) -> Result<(), String> {
-        self.replace(range, text)?;
-        if !text.is_empty() {
-            let len = text
-                .chars()
-                .filter(|ch| !ch.is_control())
-                .map(char::len_utf8)
-                .sum::<usize>();
-            self.marked = Some(self.cursor - len..self.cursor);
+        if text.is_empty() {
+            self.cancel_mark();
+            return Ok(());
+        }
+        // Keep the original bounded field across all updates to one composition.
+        let original = self
+            .before_mark
+            .is_none()
+            .then(|| (self.text.clone(), self.cursor, self.anchor));
+        self.marked = Some(self.replace_text(range, text)?);
+        if let Some(original) = original {
+            self.before_mark = Some(original);
         }
         Ok(())
     }
 
+    pub fn unmark(&mut self) {
+        self.marked = None;
+        self.before_mark = None;
+    }
+
     pub fn cancel_mark(&mut self) {
-        if let Some(range) = self.marked.take() {
-            self.text.replace_range(range.clone(), "");
-            self.cursor = range.start;
-            self.anchor = self.cursor;
+        if let Some(original) = self.before_mark.take() {
+            (self.text, self.cursor, self.anchor) = original;
         }
+        self.marked = None;
     }
 
     pub fn move_cursor(&mut self, offset: usize, extend: bool) {
@@ -282,7 +300,7 @@ impl LineEditor {
         if !extend {
             self.anchor = self.cursor;
         }
-        self.marked = None;
+        self.unmark();
     }
 
     fn left(&self) -> usize {
@@ -308,7 +326,7 @@ impl LineEditor {
         self.text.replace_range(range.clone(), "");
         self.cursor = range.start;
         self.anchor = self.cursor;
-        self.marked = None;
+        self.unmark();
     }
 
     fn key(&mut self, event: &KeyDownEvent) -> Action {
@@ -556,7 +574,7 @@ impl InputState {
                 return Action::ReturnToTerminal;
             }
             if key == "tab" {
-                self.fields[self.field].marked = None;
+                self.fields[self.field].unmark();
                 let mut order = vec![Ok(1), Ok(2), Ok(3), Ok(0), Err(ConnectionButton::Advanced)];
                 if self.advanced {
                     order.extend([Ok(4), Err(ConnectionButton::Browse), Ok(5)]);
@@ -622,7 +640,7 @@ impl InputState {
             return match key {
                 "escape" => Action::CloseFind,
                 "tab" => {
-                    self.find.marked = None;
+                    self.find.unmark();
                     self.find_focus = (self.find_focus + if m.shift { 3 } else { 1 }) % 4;
                     Action::None
                 }
@@ -1053,6 +1071,24 @@ mod tests {
             state.key(&key("ctrl-enter"), TermMode::empty()),
             Action::None
         );
+    }
+
+    #[test]
+    fn cancelling_preedit_restores_the_original_text_and_selection_direction() {
+        let mut state = InputState::default();
+        state.set_surface(Surface::Find);
+        state.commit(None, "前😀后").unwrap();
+        state.find.cursor = "前".len();
+        state.mark(None, "候").unwrap();
+        state.mark(None, "候补").unwrap();
+        state.key(&key("escape"), TermMode::empty());
+        assert_eq!(state.find.text, "前😀后");
+        assert_eq!(state.find.utf16_selection(), 1..4);
+        assert!(state.find.cursor < state.find.anchor);
+        state.mark(None, "候").unwrap();
+        state.commit(None, "文").unwrap();
+        state.cancel_composition();
+        assert_eq!(state.find.text, "前文");
     }
 
     #[test]
