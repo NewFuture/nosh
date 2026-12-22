@@ -195,8 +195,9 @@ jobs:
       - name: native CPU executable
         run: cargo build -p nosh-cli --release --locked
       - name: native desktop PTY and SSH regressions (no model or display)
+        run: cargo test -p nosh-desktop --features gpui --locked -- --test-threads=1
+      - name: standalone nosh shell state in the desktop PTY
         run: |
-          cargo test -p nosh-desktop --features gpui --locked -- --test-threads=1
           $env:NOSH_TEST_BINARY = (Resolve-Path .\target\release\nosh.exe).Path
           cargo test -p nosh-desktop --locked real_nosh_keeps_shell_state -- --ignored --test-threads=1
       - name: single-file Windows GUI subsystem and ConPTY

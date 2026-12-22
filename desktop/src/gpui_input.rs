@@ -170,6 +170,7 @@ impl ConnectionButton {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Action {
     None,
+    Consumed,
     Write(Vec<u8>),
     Copy(String),
     CopyTerminal,
@@ -219,8 +220,14 @@ impl LineEditor {
     }
 
     pub fn utf16_range(&self, range: Range<usize>) -> Range<usize> {
-        self.text[..range.start].encode_utf16().count()
-            ..self.text[..range.end].encode_utf16().count()
+        self.utf16_offset(range.start)..self.utf16_offset(range.end)
+    }
+
+    pub fn utf16_offset(&self, byte: usize) -> usize {
+        // A hit test can still refer to the layout from before an IME edit.
+        self.text[..self.text.floor_char_boundary(byte)]
+            .encode_utf16()
+            .count()
     }
 
     fn byte_offset(&self, utf16: usize) -> usize {
@@ -372,6 +379,7 @@ impl LineEditor {
 
 #[derive(Default)]
 pub struct InputState {
+    confirmation_enter: bool,
     pub surface: Surface,
     pub closing: Option<ClosePrompt>,
     pub pasting: Option<PasteReview>,
@@ -543,6 +551,12 @@ impl InputState {
     pub fn key(&mut self, event: &KeyDownEvent, mode: TermMode) -> Action {
         let key = event.keystroke.key.as_str();
         let m = event.keystroke.modifiers;
+        if key == "enter" {
+            if event.is_held && self.confirmation_enter {
+                return Action::Consumed;
+            }
+            self.confirmation_enter = self.closing.is_some() || self.pasting.is_some();
+        }
         if let Some(prompt) = &mut self.closing {
             return confirmation_key(
                 event,
@@ -867,6 +881,49 @@ mod tests {
                 .preview()
                 .contains("\\u{1b}")
         );
+    }
+
+    #[test]
+    fn held_confirmation_enter_does_not_submit_to_the_terminal() {
+        let mode = TermMode::empty();
+        let enter = key("enter");
+        let repeat = KeyDownEvent {
+            is_held: true,
+            ..key("enter")
+        };
+        for (paste, confirm, expected) in [
+            (true, false, Action::CancelPaste),
+            (true, true, Action::ConfirmPaste),
+            (false, false, Action::CancelClose),
+            (false, true, Action::ConfirmClose),
+        ] {
+            let mut state = InputState::default();
+            if paste {
+                state.pasting = Some(PasteReview::new(1, "one\ntwo".into()).unwrap());
+            } else {
+                state.begin_close(CloseTarget::Tab(1));
+            }
+            if confirm {
+                state.key(&key("right"), mode);
+            }
+            assert_eq!(state.key(&enter, mode), expected);
+            state.pasting = None;
+            state.closing = None;
+            assert_eq!(state.key(&repeat, mode), Action::Consumed);
+            assert_eq!(state.key(&repeat, mode), Action::Consumed);
+            assert_eq!(state.key(&enter, mode), Action::Write(vec![b'\r']));
+            assert_eq!(state.key(&repeat, mode), Action::Write(vec![b'\r']));
+        }
+    }
+
+    #[test]
+    fn stale_layout_offsets_snap_to_current_unicode_boundaries() {
+        let mut editor = LineEditor::default();
+        editor.replace(None, "😀中文").unwrap();
+        assert_eq!(editor.utf16_offset(2), 0);
+        assert_eq!(editor.utf16_offset(5), 2);
+        assert_eq!(editor.utf16_offset(7), 3);
+        assert_eq!(editor.utf16_offset(30), 4);
     }
 
     #[test]

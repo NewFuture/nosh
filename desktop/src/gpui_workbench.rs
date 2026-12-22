@@ -813,6 +813,7 @@ impl Desktop {
     fn action(&mut self, action: Action, window: &mut Window, cx: &mut Context<Self>) {
         match action {
             Action::None => {}
+            Action::Consumed => return,
             Action::Write(bytes) => self.write(bytes),
             Action::Copy(text) => cx.write_to_clipboard(ClipboardItem::new_string(text)),
             Action::CopyTerminal => {
@@ -2661,11 +2662,7 @@ impl EntityInputHandler for Desktop {
         let byte = self.field_layouts[index].as_ref()?.closest_index_for_x(
             pos.x - self.field_bounds[index].left() + self.field_offsets[index],
         );
-        Some(
-            self.input.editor(target).text[..byte.min(self.input.editor(target).text.len())]
-                .encode_utf16()
-                .count(),
-        )
+        Some(self.input.editor(target).utf16_offset(byte))
     }
 }
 
