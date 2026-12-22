@@ -1,9 +1,8 @@
 use std::ops::Range;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::TermMode;
@@ -144,11 +143,11 @@ pub struct Desktop {
     next_id: u64,
     sender: Sender<(u64, PtyEvent)>,
     events: Receiver<(u64, PtyEvent)>,
-    dirty: Arc<AtomicBool>,
+    wake: async_channel::Sender<()>,
     error: String,
     form_error: String,
     validate_destination: bool,
-    notice: Option<(String, Instant)>,
+    notice: Option<(String, gpui::Task<()>)>,
     input: InputState,
     bounds: Bounds<Pixels>,
     cell: gpui::Size<Pixels>,
@@ -168,6 +167,7 @@ pub struct Desktop {
 impl Desktop {
     pub fn new(options: Options, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let (sender, events) = mpsc::channel();
+        let (wake, wakeups) = async_channel::bounded(1);
         let settings_path = options
             .settings
             .or_else(|| dirs::config_dir().map(|p| p.join("nosh").join("desktop-gpui.json")));
@@ -223,7 +223,7 @@ impl Desktop {
             next_id: 1,
             sender,
             events,
-            dirty: Arc::new(AtomicBool::new(true)),
+            wake,
             error,
             form_error: String::new(),
             validate_destination: false,
@@ -253,40 +253,38 @@ impl Desktop {
             .is_err()
         });
         cx.spawn(async move |view, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(16))
-                    .await;
+            while wakeups.recv().await.is_ok() {
                 if view
                     .update(cx, |this, cx| {
-                        if this.dirty.swap(false, Ordering::AcqRel) {
-                            this.pump();
-                            cx.notify();
-                        }
-                        if this
-                            .notice
-                            .as_ref()
-                            .is_some_and(|(_, until)| Instant::now() >= *until)
-                        {
-                            this.notice = None;
-                            cx.notify();
-                        }
+                        this.pump(cx);
+                        cx.notify();
                     })
                     .is_err()
                 {
                     break;
                 }
+                // Coalesce bursts without polling idle windows.
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
             }
         })
         .detach();
         desktop
     }
 
-    fn show_notice(&mut self, message: String) {
-        self.notice = Some((message, Instant::now() + Duration::from_secs(5)));
+    fn show_notice(&mut self, message: String, cx: &mut Context<Self>) {
+        let expiry = cx.spawn(async move |view, cx| {
+            cx.background_executor().timer(Duration::from_secs(5)).await;
+            let _ = view.update(cx, |this, cx| {
+                this.notice = None;
+                cx.notify();
+            });
+        });
+        self.notice = Some((message, expiry));
     }
 
-    fn pump(&mut self) {
+    fn pump(&mut self, cx: &mut Context<Self>) {
         while let Ok((id, event)) = self.events.try_recv() {
             let Some(session) = self.sessions.iter_mut().find(|t| t.id == id) else {
                 continue;
@@ -312,6 +310,7 @@ impl Desktop {
                     "Paste cancelled: its target session ended. Nothing was sent."
                 )
                 .into(),
+                cx,
             );
         }
     }
@@ -327,11 +326,12 @@ impl Desktop {
         if self.input.closing.is_some() || self.input.pasting.is_some() {
             return;
         }
-        let dirty = self.dirty.clone();
+        let wake = self.wake.clone();
         match TerminalBackend::with_wake(
             self.next_id,
             Arc::new(move || {
-                dirty.store(true, Ordering::Release);
+                // Full means a redraw is already pending; closed means the view is gone.
+                let _ = wake.try_send(());
             }),
             self.sender.clone(),
             settings,
@@ -466,10 +466,13 @@ impl Desktop {
         } else if let Err(error) = self.save_connection(&connection) {
             self.form_error = error;
         } else {
-            self.show_notice(tr!(
-                format!("已保存「{}」，未发起连接。", connection.name),
-                format!("Saved {}. No connection was started.", connection.name)
-            ));
+            self.show_notice(
+                tr!(
+                    format!("已保存「{}」，未发起连接。", connection.name),
+                    format!("Saved {}. No connection was started.", connection.name)
+                ),
+                cx,
+            );
             self.input.set_surface(self.workspace_surface());
         }
         cx.notify();
@@ -663,10 +666,13 @@ impl Desktop {
                     match self.persist_settings(settings) {
                         Ok(()) => {
                             self.action(Action::ReturnToTerminal, window, cx);
-                            self.show_notice(tr!(
-                                format!("已移除「{name}」，现有会话不受影响。"),
-                                format!("Removed {name}. Open sessions were not changed.")
-                            ));
+                            self.show_notice(
+                                tr!(
+                                    format!("已移除「{name}」，现有会话不受影响。"),
+                                    format!("Removed {name}. Open sessions were not changed.")
+                                ),
+                                cx,
+                            );
                         }
                         Err(error) => self.report_error(error),
                     }
@@ -713,7 +719,7 @@ impl Desktop {
         }
     }
 
-    fn review_paste(&mut self, text: String) {
+    fn review_paste(&mut self, text: String, cx: &mut Context<Self>) {
         if !self.input.terminal_enabled() {
             return;
         }
@@ -735,11 +741,11 @@ impl Desktop {
                 self.input.pasting = Some(review);
                 self.selecting = false;
             }
-            Ok(review) => self.send_paste(review),
+            Ok(review) => self.send_paste(review, cx),
         }
     }
 
-    fn send_paste(&mut self, review: PasteReview) {
+    fn send_paste(&mut self, review: PasteReview, cx: &mut Context<Self>) {
         if !self.input.terminal_enabled() {
             return;
         }
@@ -753,6 +759,7 @@ impl Desktop {
                     "Paste cancelled: its target is no longer active and running. Nothing was sent."
                 )
                 .into(),
+                cx,
             );
             return;
         }
@@ -826,10 +833,10 @@ impl Desktop {
                     }
                 }
             }
-            Action::PasteText(text) => self.review_paste(text),
+            Action::PasteText(text) => self.review_paste(text, cx),
             Action::ConfirmPaste => {
                 if let Some(review) = self.input.pasting.take() {
-                    self.send_paste(review);
+                    self.send_paste(review, cx);
                     window.focus(&self.focus);
                 }
             }

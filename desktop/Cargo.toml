@@ -12,10 +12,11 @@ path = "src/gpui_main.rs"
 required-features = ["gpui"]
 
 [features]
-gpui = ["dep:gpui", "dep:nosh-cli", "dep:windows-sys"]
+gpui = ["dep:gpui", "dep:async-channel", "dep:nosh-cli", "dep:windows-sys"]
 
 [dependencies]
 gpui = { version = "=0.2.2", optional = true }
+async-channel = { version = "2.5", optional = true }
 eframe = { version = "=0.31.1", default-features = false, features = ["default_fonts", "wgpu", "x11", "wayland"] }
 wgpu = "24"
 alacritty_terminal = "=0.25.1"

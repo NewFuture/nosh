@@ -102,8 +102,14 @@ impl Connection {
         } else {
             format!("{}@", self.user)
         };
-        let port = self.port.map(|p| format!(":{p}")).unwrap_or_default();
-        format!("{user}{}{port}", self.host)
+        let host = &self.host;
+        match self.port {
+            Some(port) if host.contains(':') && !host.starts_with('[') => {
+                format!("{user}[{host}]:{port}")
+            }
+            Some(port) => format!("{user}{host}:{port}"),
+            None => format!("{user}{host}"),
+        }
     }
 }
 
@@ -212,7 +218,7 @@ pub fn find_nosh(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
     let exe = if cfg!(windows) { "nosh.exe" } else { "nosh" };
     if let Ok(current) = std::env::current_exe()
         && let Some(parent) = current.parent()
-        && parent.join(exe).is_file()
+        && is_executable(&parent.join(exe))
     {
         return Ok(parent.join(exe));
     }
@@ -226,7 +232,24 @@ fn find_on_path(executable: &str) -> Option<PathBuf> {
     std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
         .filter(|folder| folder.is_absolute())
         .map(|folder| folder.join(executable))
-        .find(|path| path.is_file())
+        .find(|path| is_executable(path))
+}
+
+fn is_executable(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let Ok(path) = std::ffi::CString::new(path.as_os_str().as_bytes()) else {
+            return false;
+        };
+        // SAFETY: path is a live NUL-terminated string for this access check.
+        unsafe { libc::access(path.as_ptr(), libc::X_OK) == 0 }
+    }
+    #[cfg(not(unix))]
+    true
 }
 
 pub fn local_backend(nosh: &Path, folder: &Path) -> BackendSettings {
@@ -284,11 +307,28 @@ mod tests {
         connection.identity = r"C:\keys\my key".into();
         connection.jump = "user@jump.example:2222".into();
         let args = connection.args().unwrap();
+        assert_eq!(connection.target(), "deploy@[::1]:2222");
+        assert_eq!(args.last().unwrap(), "::1");
+        connection.host = "[::1]".into();
+        assert_eq!(connection.target(), "deploy@[::1]:2222");
         assert!(args.windows(2).any(|a| a == ["-i", r"C:\keys\my key"]));
         assert!(
             args.windows(2)
                 .any(|a| a == ["-J", "user@jump.example:2222"])
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn discovery_skips_non_executable_files() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("ssh");
+        fs::write(&path, b"").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(!is_executable(&path));
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(is_executable(&path));
     }
 
     #[test]

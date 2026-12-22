@@ -114,7 +114,13 @@ impl PasteReview {
             }
             consumed += ch.len_utf8();
             match ch {
-                '\r' => preview.push_str("\\r"),
+                '\r' => {
+                    preview.push_str("\\r");
+                    if !self.text[consumed..].starts_with('\n') {
+                        preview.push('\n');
+                        lines += 1;
+                    }
+                }
                 '\n' => {
                     preview.push('\n');
                     lines += 1;
@@ -846,6 +852,11 @@ mod tests {
             assert!(!review.allows_target(42, false));
         }
         assert_eq!(PasteReview::new(42, "a\r\nb\rc\n".into()).unwrap().lines, 4);
+        let mixed = PasteReview::new(42, format!("a\r\n{}last\rhidden", "b\r".repeat(8))).unwrap();
+        assert_eq!(mixed.lines, 11);
+        let preview = mixed.preview();
+        assert!(preview.starts_with("a\\r\nb\\r\n") && preview.contains("last\\r\n"));
+        assert!(!preview.contains("hidden") && preview.contains('['));
         let review = PasteReview::new(42, "中".repeat(MAX_PASTE_BYTES / 3)).unwrap();
         assert!(review.preview().len() < 9000);
         assert!(PasteReview::new(42, "x".repeat(MAX_PASTE_BYTES)).is_ok());

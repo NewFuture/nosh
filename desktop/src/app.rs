@@ -392,26 +392,35 @@ impl Desktop {
                 ui.add_space(8.0);
                 let mut connect = None;
                 let mut remove = None;
-                for (index, connection) in self.settings.connections.iter().enumerate() {
-                    ui.horizontal(|ui| {
-                        ui.vertical(|ui| {
-                            if ui.button(&connection.name).clicked() {
-                                connect = Some(connection.clone());
-                            }
-                            ui.label(RichText::new(connection.target()).size(10.0).weak());
-                        });
-                        ui.with_layout(egui::Layout::right_to_left(egui::Align::TOP), |ui| {
-                            if ui
-                                .small_button("x")
-                                .on_hover_text("Remove saved connection (does not close sessions)")
-                                .clicked()
-                            {
-                                remove = Some(index);
-                            }
-                        });
+                egui::ScrollArea::vertical()
+                    .max_height((ui.available_height() - 135.0).max(0.0))
+                    .show(ui, |ui| {
+                        for (index, connection) in self.settings.connections.iter().enumerate() {
+                            ui.horizontal(|ui| {
+                                ui.vertical(|ui| {
+                                    if ui.button(&connection.name).clicked() {
+                                        connect = Some(connection.clone());
+                                    }
+                                    ui.label(RichText::new(connection.target()).size(10.0).weak());
+                                });
+                                ui.with_layout(
+                                    egui::Layout::right_to_left(egui::Align::TOP),
+                                    |ui| {
+                                        if ui
+                                            .small_button("x")
+                                            .on_hover_text(
+                                                "Remove saved connection (does not close sessions)",
+                                            )
+                                            .clicked()
+                                        {
+                                            remove = Some(index);
+                                        }
+                                    },
+                                );
+                            });
+                            ui.add_space(7.0);
+                        }
                     });
-                    ui.add_space(7.0);
-                }
                 if let Some(connection) = connect {
                     self.new_ssh(ctx, connection);
                 }

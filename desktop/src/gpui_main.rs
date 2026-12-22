@@ -12,7 +12,8 @@ use gpui::{
 use gpui_workbench::{Desktop, Options};
 
 fn main() {
-    nosh_cli::dispatch_embedded();
+    // SAFETY: no GUI, executor or other threads have started yet.
+    unsafe { nosh_cli::dispatch_embedded() };
     let options = Options::parse();
     Application::new().run(move |cx: &mut App| {
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
@@ -32,7 +33,7 @@ fn main() {
             Ok(_) => cx.activate(true),
             Err(error) => {
                 eprintln!("nosh-gpui: cannot open native window: {error:#}");
-                cx.quit();
+                std::process::exit(1);
             }
         }
     });

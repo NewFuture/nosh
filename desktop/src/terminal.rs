@@ -374,29 +374,39 @@ impl TerminalBackend {
         let selection = content.selection;
         let cursor = content.cursor;
         let colors = content.colors;
-        for indexed in content.display_iter {
-            let row = indexed.point.line.0 + offset;
-            if row < 0 {
-                continue;
-            }
-            let origin = rect.min
+        let origin_for = |point: Point| {
+            rect.min
                 + egui::vec2(
-                    indexed.point.column.0 as f32 * cell_size.x,
-                    row as f32 * cell_size.y,
-                );
-            let bounds = Rect::from_min_size(origin, cell_size);
-            let mut fg = terminal_color(indexed.fg, colors);
-            let mut bg = terminal_color(indexed.bg, colors);
-            if indexed.flags.contains(Flags::INVERSE) {
-                std::mem::swap(&mut fg, &mut bg);
-            }
-            if selection.is_some_and(|selection| selection.contains(indexed.point)) {
-                bg = Color32::from_rgb(73, 65, 103);
-            }
+                    point.column.0 as f32 * cell_size.x,
+                    (point.line.0 + offset) as f32 * cell_size.y,
+                )
+        };
+        // Spacer backgrounds must not paint over the right half of wide glyphs.
+        for indexed in term.renderable_content().display_iter {
+            let bounds = Rect::from_min_size(origin_for(indexed.point), cell_size);
+            let bg = if selection.is_some_and(|selection| selection.contains(indexed.point)) {
+                Color32::from_rgb(73, 65, 103)
+            } else if indexed.flags.contains(Flags::INVERSE) {
+                terminal_color(indexed.fg, colors)
+            } else {
+                terminal_color(indexed.bg, colors)
+            };
             painter.rect_filled(bounds, 0, bg);
+        }
+        for indexed in content.display_iter {
             if !indexed.flags.intersects(
                 Flags::WIDE_CHAR_SPACER | Flags::LEADING_WIDE_CHAR_SPACER | Flags::HIDDEN,
             ) {
+                let origin = origin_for(indexed.point);
+                let bounds = Rect::from_min_size(origin, cell_size);
+                let mut fg = terminal_color(
+                    if indexed.flags.contains(Flags::INVERSE) {
+                        indexed.bg
+                    } else {
+                        indexed.fg
+                    },
+                    colors,
+                );
                 let mut text = indexed.c.to_string();
                 if let Some(zero_width) = indexed.zerowidth() {
                     text.extend(zero_width);
@@ -838,10 +848,7 @@ mod tests {
             "SSH must report failure; screen: {}",
             terminal.screen_text()
         );
-        assert!(
-            terminal.screen_text().contains("ssh:"),
-            "SSH diagnostic missing"
-        );
+        wait_for(&terminal, &events, "ssh:");
     }
 
     #[test]

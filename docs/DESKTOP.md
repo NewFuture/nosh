@@ -58,7 +58,8 @@ shell 仍可用，需要 AI 时在终端显式运行 `nosh model pull` 安装；
 分别传为独立的 `-l`、`-p`、`-i`、`-J` 参数，不拼接 shell 命令。
 
 `Connect once` 只打开会话；`Save and connect` 另存连接元数据。保存的连接支持重复
-打开多个独立终端，也可从侧栏移除；移除配置不关闭已运行的会话。
+打开多个独立终端，也可从侧栏滚动查看或移除；移除配置不关闭已运行的会话。
+带端口的 IPv6 目标显示为 `[地址]:端口`，不改变传给 OpenSSH 的主机参数。
 
 - 认证、密码、密钥口令、首次主机指纹验证均在真正的 SSH 终端中完成，不由 AI 读取。
 - 目标连接显式要求 `StrictHostKeyChecking=ask`；不提供忽略主机密钥变化的按钮。
@@ -261,7 +262,9 @@ Bracketed paste 并不保证所有程序不会执行换行。SSH 字段、查找
 窗口缩放、滚动历史、拖动选择、Ctrl+Shift+C/V 复制粘贴及 Ctrl+加号/减号
 字体缩放（Ctrl+0 重置）；字号按钮在状态栏。正向和反向拖选均包含首尾单元格。
 桌面 PTY 默认设置 `TERM=xterm-256color`，协议查询在 I/O 路径回复，后台会话不依赖绘制。
-颜色查询优先使用终端的 OSC 覆盖，重置后使用默认调色板。
+颜色查询优先使用终端的 OSC 覆盖，重置后使用默认调色板。回复读取解析批次结束后的
+调色板；同一批次内多次改色并查询时，早期查询也可能得到后来的颜色。
+GPUI 合并 PTY 唤醒信号，空闲时不轮询；状态提示单独计时。
 SSH 字段支持点击定位、左右/Home/End、Shift 扩选、Backspace/Delete、
 Ctrl+A/C/X/V、UTF-16 范围替换及 IME 预编辑。Tab / Shift+Tab 先遍历
 主机、用户、端口、显示名称和高级选项开关，仅展开时进入身份文件、Browse、跳板机，
@@ -282,6 +285,7 @@ egui 的独立 AI 建议面板和主题切换；AI 仍通过真实 nosh 终端�
 
 ```powershell
 cargo test -p nosh-desktop --features gpui --locked -- --test-threads=1
+cargo test -p nosh-desktop --features gpui --release --locked --test embedded_shell -- --test-threads=1
 cargo clippy -p nosh-desktop --features gpui --lib --bins --locked -- -D warnings
 ```
 

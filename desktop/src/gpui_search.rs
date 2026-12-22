@@ -93,7 +93,12 @@ impl OutputSearch {
         revision: u64,
     ) -> bool {
         let Some(regex) = &mut self.regex else {
-            return std::mem::take(&mut self.bar_at_bottom);
+            let changed = self.rows != 0 || self.limited || self.more_matches || self.bar_at_bottom;
+            self.rows = 0;
+            self.limited = false;
+            self.more_matches = false;
+            self.bar_at_bottom = false;
+            return changed;
         };
         let previous_scope = (
             self.rows,
@@ -421,6 +426,12 @@ mod tests {
             search.matches.is_empty(),
             "old rows are explicitly outside the bounded scope"
         );
+        search.set_query("");
+        assert!(search.refresh(&mut term, 0));
+        assert!(!search.limited && search.rows == 0);
+        assert!(!search.refresh(&mut term, 0));
+        search.set_query("needle");
+        search.refresh(&mut term, 0);
         Processor::<StdSyncHandler>::new().advance(&mut term, b"\x1b[3J\x1b[2J\x1b[Hneedle");
         search.refresh(&mut term, 1);
         assert_eq!(search.matches.len(), 1);

@@ -31,7 +31,11 @@ fn shell_arguments(mut arguments: Vec<OsString>) -> Option<Vec<OsString>> {
 /// Dispatch self-exec shell/worker modes before GUI initialization or parsing.
 /// Returns only for a normal desktop invocation. The CLI's worker allocator is
 /// linked into the host and stays unbounded until the worker enables its budget.
-pub fn dispatch_embedded() {
+///
+/// # Safety
+/// Call only during single-threaded process startup. The embedded CLI may
+/// change the Unix process environment before starting runtime threads.
+pub unsafe fn dispatch_embedded() {
     let Some(arguments) = shell_arguments(std::env::args_os().collect()) else {
         return;
     };

@@ -186,7 +186,11 @@ enum Cmd {
 }
 
 /// Run the ordinary CLI in a fresh process, before any runtime/UI threads exist.
-pub fn run() -> ! {
+///
+/// # Safety
+/// Call only during single-threaded process startup. On Unix the bootstrap
+/// changes process environment variables before starting runtime threads.
+pub unsafe fn run() -> ! {
     run_from_args(std::env::args_os().collect())
 }
 
