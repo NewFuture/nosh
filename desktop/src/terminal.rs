@@ -730,17 +730,22 @@ mod tests {
                 printf '\033]111\007\033]11;?\007'
                 read_color 1c1c/1e1e/2626
                 printf 'colors-ok:%s' "$TERM"
+                IFS= read -r ack && [ "$ack" = ok ]
             "#
                 .into(),
             ],
             ..Default::default()
         };
         let terminal = TerminalBackend::with_wake(1, Arc::new(|| {}), sender, settings).unwrap();
+        // Keep the slave open until the final output has reached the grid.
         wait_for(&terminal, &events, "colors-ok:xterm-256color");
+        terminal.write(b"ok\n".to_vec()).unwrap();
         assert!(
-            !events
-                .try_iter()
-                .any(|(_, event)| matches!(event, PtyEvent::Title(_) | PtyEvent::ResetTitle))
+            matches!(
+                events.recv_timeout(Duration::from_secs(5)),
+                Ok((1, PtyEvent::ChildExit(0)))
+            ),
+            "expected a clean exit without queued title events"
         );
     }
 
@@ -821,6 +826,7 @@ mod tests {
             ..Default::default()
         };
         let mut settings = crate::connections::ssh_backend(&connection).unwrap();
+        settings.env.insert("LC_ALL".into(), "C".into());
         settings.args.splice(
             0..0,
             [
@@ -832,23 +838,28 @@ mod tests {
         );
         let (sender, events) = mpsc::channel();
         let terminal = TerminalBackend::new(2, egui::Context::default(), sender, settings).unwrap();
-        let start = Instant::now();
-        let mut exit = None;
-        while start.elapsed() < Duration::from_secs(10) {
-            if let Ok((_, PtyEvent::ChildExit(code))) =
-                events.recv_timeout(Duration::from_millis(100))
-            {
-                exit = Some(code);
-                break;
-            }
-        }
-        assert_eq!(
-            exit,
-            Some(255),
+        assert!(
+            matches!(
+                events.recv_timeout(Duration::from_secs(10)),
+                Ok((2, PtyEvent::ChildExit(255)))
+            ),
             "SSH must report failure; screen: {}",
             terminal.screen_text()
         );
-        wait_for(&terminal, &events, "ssh:");
+        // ChildExit precedes the final PTY drain. Exit follows it.
+        assert!(
+            matches!(
+                events.recv_timeout(Duration::from_secs(5)),
+                Ok((2, PtyEvent::Exit))
+            ),
+            "SSH output was not drained"
+        );
+        let screen = terminal.screen_text();
+        assert!(
+            screen.contains("ssh: connect to host 127.0.0.1")
+                || screen.contains("banner exchange: Connection"),
+            "SSH connection diagnostic missing: {screen}"
+        );
     }
 
     #[test]
