@@ -425,33 +425,48 @@ fn path_summary(path: &str, columns: usize) -> String {
     if style::width(&path) <= columns {
         return path;
     }
-    let prefix = if path.starts_with("~/") {
-        "~/"
-    } else if path.starts_with('/') {
+    let sep = if cfg!(windows) && path.contains('\\') {
+        "\\"
+    } else {
         "/"
+    };
+    let prefix = if cfg!(windows)
+        && path.as_bytes()[0].is_ascii_alphabetic()
+        && path.get(1..3).is_some_and(|s| matches!(s, ":\\" | ":/"))
+    {
+        &path[..3]
+    } else if path.starts_with("~/")
+        || (cfg!(windows) && (path.starts_with(r"~\") || path.starts_with(r"\\")))
+    {
+        &path[..2]
+    } else if path.starts_with(std::path::is_separator) {
+        &path[..1]
     } else {
         ""
     };
-    let parts: Vec<_> = path
-        .trim_start_matches("~/")
-        .split('/')
+    let parts: Vec<_> = path[prefix.len()..]
+        .split(std::path::is_separator)
         .filter(|part| !part.is_empty())
         .collect();
     for keep in [2, 1] {
         if parts.len() > keep {
-            let summary = format!("{prefix}.../{}", parts[parts.len() - keep..].join("/"));
+            let summary = format!("{prefix}...{sep}{}", parts[parts.len() - keep..].join(sep));
             if style::width(&summary) <= columns {
                 return summary;
             }
         }
     }
     if let Some(leaf) = parts.last().filter(|_| parts.len() > 1) {
-        let marked = format!(".../{leaf}");
+        let marked = format!("...{sep}{leaf}");
         if style::width(&marked) <= columns {
             return marked;
         }
     }
-    let prefix = format!("{prefix}{}", if parts.len() > 1 { ".../" } else { "" });
+    let prefix = if parts.len() > 1 {
+        format!("{prefix}...{sep}")
+    } else {
+        prefix.to_owned()
+    };
     if style::width(&prefix) >= columns {
         return style::clip_line("...", columns, 0, "");
     }
@@ -2095,6 +2110,20 @@ mod tests {
         editor.columns = 80;
         let text = compose(context(&editor, &keys)).text;
         assert!(text.ends_with("Auto"));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn narrow_windows_paths_show_the_working_directory_instead_of_the_first_folders() {
+        let path = r"C:\projects\worktrees\nosh\desktop";
+        assert_eq!(path_summary(path, 20), r"C:\...\nosh\desktop");
+        assert_eq!(path_summary(path, 14), r"C:\...\desktop");
+        assert_eq!(path_summary(path, 11), r"...\desktop");
+        assert_eq!(
+            path_summary(r"~\projects\worktrees\中文", 10),
+            r"~\...\中文"
+        );
+        assert_eq!(path_summary(path, 64), path);
     }
 
     #[test]

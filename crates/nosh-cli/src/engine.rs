@@ -112,6 +112,14 @@ fn load_error(error: HubError) -> EngineLoadError {
 }
 
 pub(crate) fn missing_model(name: &str, id: &str) -> String {
+    if let Some(command) = crate::embedded::shell_command() {
+        return tr!(
+            format!("模型 {name} 未安装。查看下载和导入选项：`{command} model --help`"),
+            format!(
+                "Model {name} is not installed. For download and import options, run `{command} model --help`"
+            )
+        );
+    }
     if net::is_offline() {
         tr!(
             format!(
